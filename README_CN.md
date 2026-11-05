@@ -132,3 +132,21 @@ Windows 10/11用户解压轻量安装包后，双击 `一键安装环境并启�
 - 联网下载、离线导入、环境安装和训练命令。
 
 完整操作步骤见 `training/qwen3_full/README_CN.md`。仓库不包含模型权重、真实患者数据或训练结果；示例数据不能用于研究结论。
+
+## 自动测试
+
+Windows 上双击 `运行全部测试.bat`，即可依次运行：
+
+1. Python 后端与训练流水线的单元/接口测试；
+2. PowerShell、Python 和 JavaScript 语法检查；
+3. 浏览器端录音、实时回应、上传重试、访谈推进和后台页面测试。
+
+也可以在终端运行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_tests.ps1
+```
+
+测试使用临时目录和模拟服务，不读取真实患者数据，不联网下载模型，也不会启动训练。每次推送
+到 GitHub 后，Actions 会在干净的 Windows 环境自动重复同一套测试。逐函数对应关系见
+`tests/FUNCTION_TEST_MATRIX.md`；新增函数但没有同步更新测试清单时，自动测试会失败。
