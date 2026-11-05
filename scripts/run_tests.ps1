@@ -2,6 +2,13 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
+# GitHub's English Windows image defaults Python stdout to cp1252.  The
+# application and its diagnostics contain Chinese text, so force a stable
+# UTF-8 console for both local runs and CI.
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+
 function Find-Python {
     if (Get-Command py -ErrorAction SilentlyContinue) {
         try {
