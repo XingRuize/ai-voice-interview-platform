@@ -33,7 +33,7 @@ $PythonExe = $Python[0]
 $PythonPrefix = @()
 if ($Python.Count -gt 1) { $PythonPrefix = $Python[1..($Python.Count - 1)] }
 
-Invoke-Checked "Python syntax" { & $PythonExe @PythonPrefix -m compileall -q web_app.py training/qwen3_full/scripts tests }
+Invoke-Checked "Python syntax" { & $PythonExe @PythonPrefix -m compileall -q web_app.py interview_platform training/qwen3_full/scripts tests }
 Invoke-Checked "Python unit and integration tests" { & $PythonExe @PythonPrefix -m unittest discover -s tests -v }
 
 Write-Host "`n== PowerShell syntax ==" -ForegroundColor Cyan
@@ -52,7 +52,15 @@ if ($SyntaxErrors) {
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
     throw "Node.js was not found. Install Node.js 20 or newer to run browser tests."
 }
-Invoke-Checked "JavaScript syntax" { & node --check public/app.js }
-Invoke-Checked "Browser function tests" { & node --test tests_js/app.test.js }
+$JavaScriptModules = Get-ChildItem (Join-Path $Root "public\js") -Recurse -Filter "*.mjs"
+Invoke-Checked "JavaScript syntax" {
+    foreach ($Module in $JavaScriptModules) {
+        & node --check $Module.FullName
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+}
+$JavaScriptTests = Get-ChildItem (Join-Path $Root "tests_js") -Filter "*.test.mjs"
+if (-not $JavaScriptTests) { throw "No browser test modules were found." }
+Invoke-Checked "Browser function tests" { & node --test @($JavaScriptTests.FullName) }
 
 Write-Host "`nAll tests passed." -ForegroundColor Green

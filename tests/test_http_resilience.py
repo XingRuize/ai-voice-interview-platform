@@ -5,6 +5,7 @@ import tempfile
 import threading
 import types
 import unittest
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 try:
@@ -20,20 +21,22 @@ except ModuleNotFoundError:
     requests_stub.post = lambda *args, **kwargs: None
     sys.modules["requests"] = requests_stub
 
-import web_app
+from interview_platform import audio_workflow, http_handler, session_service, session_store
 
 
 class HttpResilienceTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
-        self.original_data_dir = web_app.DATA_DIR
-        self.original_log_dir = web_app.LOG_DIR
-        self.original_runtime_log = web_app.RUNTIME_LOG
-        web_app.DATA_DIR = Path(self.temp_dir.name) / "data"
-        web_app.LOG_DIR = Path(self.temp_dir.name) / "logs"
-        web_app.RUNTIME_LOG = web_app.LOG_DIR / "web_app.log"
-        web_app.DATA_DIR.mkdir(parents=True)
-        self.server = web_app.ThreadingHTTPServer(("127.0.0.1", 0), web_app.AppHandler)
+        self.original_data_dir = session_store.DATA_DIR
+        self.original_audio_workflow = http_handler.AppHandler.audio_workflow
+        self.original_session_service = http_handler.AppHandler.session_service
+        session_store.DATA_DIR = Path(self.temp_dir.name) / "data"
+        session_store.DATA_DIR.mkdir(parents=True)
+        http_handler.AppHandler.audio_workflow = audio_workflow.AudioWorkflow()
+        http_handler.AppHandler.session_service = session_service.SessionService(
+            data_dir=session_store.DATA_DIR
+        )
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), http_handler.AppHandler)
         self.server.daemon_threads = True
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -42,9 +45,9 @@ class HttpResilienceTests(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=2)
-        web_app.DATA_DIR = self.original_data_dir
-        web_app.LOG_DIR = self.original_log_dir
-        web_app.RUNTIME_LOG = self.original_runtime_log
+        session_store.DATA_DIR = self.original_data_dir
+        http_handler.AppHandler.audio_workflow = self.original_audio_workflow
+        http_handler.AppHandler.session_service = self.original_session_service
         self.temp_dir.cleanup()
 
     def request(self, method, path, body=b"", headers=None):
@@ -80,7 +83,7 @@ class HttpResilienceTests(unittest.TestCase):
                 "audio_duration_seconds": 3.25,
             },
         }
-        web_app.save_session(session)
+        session_store.save_session(session)
         status, _, payload = self.request(
             "POST",
             f"/api/sessions/{session_id}/audio",
@@ -96,12 +99,12 @@ class HttpResilienceTests(unittest.TestCase):
         self.assertEqual(payload["duration_seconds"], 3.25)
 
     def test_backend_exception_is_returned_as_json(self):
-        original = web_app.AppHandler.upload_audio
+        original = http_handler.AppHandler.upload_audio
 
         def fail_upload(*args, **kwargs):
             raise RuntimeError("simulated conversion failure")
 
-        web_app.AppHandler.upload_audio = fail_upload
+        http_handler.AppHandler.upload_audio = fail_upload
         try:
             status, headers, payload = self.request(
                 "POST",
@@ -113,7 +116,7 @@ class HttpResilienceTests(unittest.TestCase):
                 },
             )
         finally:
-            web_app.AppHandler.upload_audio = original
+            http_handler.AppHandler.upload_audio = original
         self.assertEqual(status, 500)
         self.assertEqual(payload["error"], "simulated conversion failure")
         self.assertEqual(payload["request_id"], "exception-test")

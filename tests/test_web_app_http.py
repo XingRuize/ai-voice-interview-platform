@@ -7,13 +7,15 @@ import threading
 import time
 import unittest
 import wave
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
 from test_support import install_requests_stub
 
 install_requests_stub()
-import web_app
+from interview_platform import audio_workflow, config, http_handler, server as app_server
+from interview_platform import session_service, session_store, speech
 
 
 class FakeSpeech:
@@ -63,7 +65,7 @@ def fake_ffmpeg(command, **kwargs):
 
 class HandlerUtilityTests(unittest.TestCase):
     def handler(self, length, body=b""):
-        handler = object.__new__(web_app.AppHandler)
+        handler = object.__new__(http_handler.AppHandler)
         handler.headers = {"Content-Length": length, "X-Request-Id": "bad ! id"}
         handler.rfile = io.BytesIO(body)
         return handler
@@ -72,7 +74,7 @@ class HandlerUtilityTests(unittest.TestCase):
         handler = self.handler("7", b'{"x":1}')
         self.assertEqual(handler.request_identifier(), "badid")
         self.assertEqual(handler.read_json(), {"x": 1})
-        self.assertTrue(handler.require_pin(f"pin={web_app.ADMIN_PIN}"))
+        self.assertTrue(handler.require_pin(f"pin={config.ADMIN_PIN}"))
         self.assertFalse(handler.require_pin("pin=wrong"))
 
     def test_read_body_validation(self):
@@ -81,14 +83,14 @@ class HandlerUtilityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "没有收到"):
             self.handler("0").read_body()
         with self.assertRaisesRegex(ValueError, "80MB"):
-            self.handler(str(web_app.MAX_BODY + 1)).read_body()
+            self.handler(str(config.MAX_BODY + 1)).read_body()
         with self.assertRaisesRegex(ConnectionError, "上传中断"):
             self.handler("5", b"xx").read_body()
 
     def test_send_api_error_ignores_disconnected_client(self):
         handler = self.handler("1", b"x")
         handler.send_json = mock.Mock(side_effect=BrokenPipeError())
-        with mock.patch("web_app.runtime_log") as log:
+        with mock.patch.object(http_handler, "runtime_log") as log:
             handler.send_api_error("error")
         log.assert_called_once()
 
@@ -97,30 +99,44 @@ class HttpApiTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
-        self.originals = {
-            "DATA_DIR": web_app.DATA_DIR,
-            "LOG_DIR": web_app.LOG_DIR,
-            "RUNTIME_LOG": web_app.RUNTIME_LOG,
-            "BASE_DIR": web_app.BASE_DIR,
-            "PUBLIC_DIR": web_app.PUBLIC_DIR,
-            "SPEECH": web_app.SPEECH,
-            "DIALOGUE": web_app.DIALOGUE,
+        self.original_data_dir = session_store.DATA_DIR
+        self.original_handler = {
+            name: getattr(http_handler.AppHandler, name)
+            for name in ("public_dir", "audio_workflow", "session_service")
         }
-        web_app.DATA_DIR = self.root / "data"
-        web_app.LOG_DIR = self.root / "logs"
-        web_app.RUNTIME_LOG = web_app.LOG_DIR / "web_app.log"
-        web_app.BASE_DIR = self.root
-        web_app.PUBLIC_DIR = self.root / "public"
-        web_app.DATA_DIR.mkdir()
-        web_app.PUBLIC_DIR.mkdir()
-        (web_app.PUBLIC_DIR / "index.html").write_text("INDEX", encoding="utf-8")
-        (web_app.PUBLIC_DIR / "app.js").write_text("APP", encoding="utf-8")
-        web_app.SPEECH = FakeSpeech()
-        web_app.DIALOGUE = FakeDialogue()
-        web_app.UPLOAD_LOCKS.clear()
-        self.ffmpeg = mock.patch("web_app.subprocess.run", side_effect=fake_ffmpeg)
-        self.ffmpeg.start()
-        self.server = web_app.ThreadingHTTPServer(("127.0.0.1", 0), web_app.AppHandler)
+        session_store.DATA_DIR = self.root / "data"
+        public_dir = self.root / "public"
+        session_store.DATA_DIR.mkdir()
+        (public_dir / "js").mkdir(parents=True)
+        (public_dir / "index.html").write_text("INDEX", encoding="utf-8")
+        (public_dir / "js" / "main.mjs").write_text("MAIN", encoding="utf-8")
+        self.fake_speech = FakeSpeech()
+        self.fake_dialogue = FakeDialogue()
+        self.settings = dict(config.SETTINGS)
+        state_lock = threading.RLock()
+        self.session_service = session_service.SessionService(
+            settings=self.settings,
+            data_dir=session_store.DATA_DIR,
+            dialogue=self.fake_dialogue,
+            state_lock=state_lock,
+        )
+        converter = audio_workflow.FFmpegAudioConverter(
+            settings=self.settings,
+            runner=fake_ffmpeg,
+        )
+        self.audio_workflow = audio_workflow.AudioWorkflow(
+            settings=self.settings,
+            speech=self.fake_speech,
+            dialogue=self.fake_dialogue,
+            base_dir=self.root,
+            converter=converter,
+            state_lock=state_lock,
+            upload_locks={},
+        )
+        http_handler.AppHandler.public_dir = public_dir
+        http_handler.AppHandler.audio_workflow = self.audio_workflow
+        http_handler.AppHandler.session_service = self.session_service
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), http_handler.AppHandler)
         self.server.daemon_threads = True
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -129,10 +145,9 @@ class HttpApiTests(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=2)
-        self.ffmpeg.stop()
-        for name, value in self.originals.items():
-            setattr(web_app, name, value)
-        web_app.UPLOAD_LOCKS.clear()
+        session_store.DATA_DIR = self.original_data_dir
+        for name, value in self.original_handler.items():
+            setattr(http_handler.AppHandler, name, value)
         self.temp.cleanup()
 
     def request(self, method, path, body=b"", headers=None):
@@ -168,7 +183,7 @@ class HttpApiTests(unittest.TestCase):
         self.assertEqual(health["headers"]["X-Request-Id"], "health-id")
         self.assertEqual(self.request("GET", "/")["raw"], b"INDEX")
         self.assertEqual(self.request("GET", "/missing-route")["raw"], b"INDEX")
-        self.assertEqual(self.request("GET", "/app.js")["raw"], b"APP")
+        self.assertEqual(self.request("GET", "/js/main.mjs")["raw"], b"MAIN")
         self.assertEqual(self.request("GET", "/%2e%2e/settings.json")["status"], 403)
 
     def test_create_get_question_audio_and_missing_session(self):
@@ -186,7 +201,7 @@ class HttpApiTests(unittest.TestCase):
         self.assertGreater(len(audio["raw"]), 44)
         again = self.request("GET", f"/api/sessions/{session['session_id']}/question/audio")
         self.assertEqual(again["status"], 200)
-        self.assertEqual(len(web_app.SPEECH.synthesized), 1)
+        self.assertEqual(len(self.fake_speech.synthesized), 1)
 
     def test_backchannel_audio_validation_and_cache(self):
         self.assertEqual(self.request("GET", "/api/backchannel/audio?key=bad")["status"], 404)
@@ -194,7 +209,7 @@ class HttpApiTests(unittest.TestCase):
         self.assertEqual(result["status"], 200)
         self.assertGreater(len(result["raw"]), 44)
         self.request("GET", "/api/backchannel/audio?key=listening")
-        self.assertEqual(len(web_app.SPEECH.synthesized), 1)
+        self.assertEqual(len(self.fake_speech.synthesized), 1)
 
     def test_audio_upload_answer_admin_export_and_audio(self):
         session = self.create_session()
@@ -226,16 +241,16 @@ class HttpApiTests(unittest.TestCase):
         self.assertEqual(answer["json"]["response_count"], 1)
 
         self.assertEqual(self.request("GET", "/api/admin/sessions?pin=wrong")["status"], 403)
-        listing = self.request("GET", f"/api/admin/sessions?pin={web_app.ADMIN_PIN}")
+        listing = self.request("GET", f"/api/admin/sessions?pin={config.ADMIN_PIN}")
         self.assertEqual(len(listing["json"]["sessions"]), 1)
-        detail = self.request("GET", f"/api/admin/session/{sid}?pin={web_app.ADMIN_PIN}")
+        detail = self.request("GET", f"/api/admin/session/{sid}?pin={config.ADMIN_PIN}")
         self.assertEqual(detail["json"]["responses"][0]["corrected_text"], "人工确认后的完整回答")
-        exported = self.request("GET", f"/api/admin/export/{sid}.csv?pin={web_app.ADMIN_PIN}")
+        exported = self.request("GET", f"/api/admin/export/{sid}.csv?pin={config.ADMIN_PIN}")
         self.assertEqual(exported["status"], 200)
         self.assertIn("attachment", exported["headers"]["Content-Disposition"])
         audio_name = detail["json"]["responses"][0]["audio_file"]
         stored_audio = self.request(
-            "GET", f"/api/admin/audio/{sid}/{audio_name}?pin={web_app.ADMIN_PIN}"
+            "GET", f"/api/admin/audio/{sid}/{audio_name}?pin={config.ADMIN_PIN}"
         )
         self.assertEqual(stored_audio["status"], 200)
 
@@ -267,21 +282,21 @@ class HttpApiTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], 200)
         self.assertEqual(result["json"]["cue"], "listening")
-        self.assertEqual(result["json"]["text"], web_app.BACKCHANNELS["listening"])
+        self.assertEqual(result["json"]["text"], speech.BACKCHANNELS["listening"])
         deadline = time.time() + 1
-        while list(web_app.session_path(sid).glob(".live_*")) and time.time() < deadline:
+        while list(session_store.session_path(sid).glob(".live_*")) and time.time() < deadline:
             time.sleep(0.01)
-        self.assertEqual(list(web_app.session_path(sid).glob(".live_*")), [])
+        self.assertEqual(list(session_store.session_path(sid).glob(".live_*")), [])
 
-        old = web_app.SETTINGS["realtime_semantic_enabled"]
-        web_app.SETTINGS["realtime_semantic_enabled"] = False
+        old = self.settings["realtime_semantic_enabled"]
+        self.settings["realtime_semantic_enabled"] = False
         try:
             disabled = self.request(
                 "POST", f"/api/sessions/{sid}/live-check", b"snippet",
                 {"Content-Type": "audio/webm"},
             )
         finally:
-            web_app.SETTINGS["realtime_semantic_enabled"] = old
+            self.settings["realtime_semantic_enabled"] = old
         self.assertEqual(disabled["json"]["cue"], "none")
 
     def test_demo_flow_filters_admin_listing(self):
@@ -299,7 +314,7 @@ class HttpApiTests(unittest.TestCase):
             {"Content-Type": "application/json"},
         )
         self.assertEqual(answer["status"], 200)
-        listing = self.request("GET", f"/api/admin/sessions?pin={web_app.ADMIN_PIN}")
+        listing = self.request("GET", f"/api/admin/sessions?pin={config.ADMIN_PIN}")
         self.assertEqual(listing["json"]["sessions"], [])
         bad_demo = self.request(
             "POST", f"/api/sessions/{sid}/demo-live-cue",
@@ -311,10 +326,10 @@ class HttpApiTests(unittest.TestCase):
         normal = self.create_session(participant="P009")
         self.create_session(participant="TEST_SKIP")
         self.create_session(participant="DEMO_SKIP", demo=True)
-        broken = web_app.DATA_DIR / "broken"
+        broken = session_store.DATA_DIR / "broken"
         broken.mkdir()
         (broken / "interview.json").write_text("not-json", encoding="utf-8")
-        rows = web_app.AppHandler.list_sessions(object.__new__(web_app.AppHandler))
+        rows = self.session_service.list_sessions()
         self.assertEqual([row["session_id"] for row in rows], [normal["session_id"]])
 
 
@@ -324,11 +339,11 @@ class RunEntrypointTests(unittest.TestCase):
         fake_server.serve_forever.side_effect = KeyboardInterrupt()
         fake_timer = mock.Mock()
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(
-            web_app, "DATA_DIR", Path(temp) / "data"
-        ), mock.patch("web_app.ThreadingHTTPServer", return_value=fake_server), mock.patch(
-            "web_app.threading.Timer", return_value=fake_timer
-        ), mock.patch("web_app.runtime_log") as log:
-            web_app.run()
+            app_server, "DATA_DIR", Path(temp) / "data"
+        ), mock.patch.object(
+            app_server.threading, "Timer", return_value=fake_timer
+        ), mock.patch.object(app_server, "runtime_log") as log:
+            app_server.run(server_class=mock.Mock(return_value=fake_server))
         fake_timer.start.assert_called_once()
         fake_server.serve_forever.assert_called_once()
         fake_server.server_close.assert_called_once()

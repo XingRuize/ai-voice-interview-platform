@@ -1,0 +1,22 @@
+/** Participant-facing HTML templates. No event handling or API calls. */
+
+import {escapeHtml} from '../core/ui.mjs';
+
+export function homeTemplate(hasSavedSession) {
+  return `<section class="hero"><div class="eyebrow">LOCAL · PRIVATE · RESEARCH</div><h1>AI语音研究访谈平台</h1><p class="hero-sub">通过标准化核心问题和受控追问，记录参与者在日常交流与就医情境中的表达。全部录音、转写和访谈记录保存在本机。</p><div class="hero-actions"><button class="button primary" id="startButton">开始一次新访谈</button><button class="button demo-button" id="demoButton">老师演示模式</button>${hasSavedSession ? '<button class="button secondary" id="continueButton">继续上次访谈</button>' : ''}</div><div class="demo-intro"><strong>想先看看效果？</strong> 演示模式不使用麦克风、不采集真实患者数据，可以直接体验连续提问、实时倾听回应和动态追问。</div><div class="feature-grid"><article class="feature-card"><div class="feature-icon">声</div><h3>连续语音对话</h3><p>同意后麦克风保持连接，AI说完后自动聆听，无需逐轮点击录音。</p></article><article class="feature-card"><div class="feature-icon">文</div><h3>自动转写</h3><p>SenseVoice生成文本并自动进入下一轮对话。</p></article><article class="feature-card"><div class="feature-icon">✓</div><h3>标准记录</h3><p>问题、音频、转写、修订和追问依据自动保存。</p></article></div></section>`;
+}
+
+export function setupTemplate() {
+  return `<section class="page"><div class="page-title"><h1>开始访谈</h1><p>请先完成匿名编号和隐私说明确认</p></div><div class="setup-grid"><div class="panel"><h2>参与者信息</h2><div class="notice">同意后，麦克风将在访谈期间保持连接。AI说话时暂停采集，AI说完后自动开始聆听；回答结束后按轮保存录音。你可以随时暂停聆听或退出。本工具不作诊断。</div><div class="field"><label for="participantId">匿名参与者编号</label><input id="participantId" autocomplete="off" placeholder="例如 P001"><small>请勿填写姓名、身份证号或联系方式。</small></div><label class="checkline"><input type="checkbox" id="consent"><span>我已阅读隐私说明，同意在本次访谈中持续启用麦克风，并按轮保存语音和转写文本。</span></label><div style="margin-top:24px;display:flex;gap:10px"><button class="button primary" id="createSession">同意并开始语音对话</button><button class="button ghost" id="backHome">返回</button></div></div><aside class="panel"><h2>对话流程</h2><ol class="steps"><li><span class="step-no">1</span><span>允许浏览器使用麦克风</span></li><li><span class="step-no">2</span><span>AI说完问题后自动开始聆听</span></li><li><span class="step-no">3</span><span>较长停顿后自动转写并进入下一轮</span></li><li><span class="step-no">4</span><span>全程可以暂停或手动结束本轮</span></li></ol></aside></div></section>`;
+}
+
+export function interviewTemplate(session, messagesHtml, progress) {
+  const question = session.question;
+  return `<section class="interview-layout"><aside class="side-panel"><div class="recording-privacy"><span class="privacy-dot"></span><strong>麦克风已连接</strong><small>AI发言时暂停采集，回答时自动录音</small></div><h3>访谈进度</h3><div class="progress-track"><div class="progress-fill" style="width:${progress}%"></div></div><div class="progress-copy">核心问题 ${Math.min(session.core_index + 1, session.total_core_questions)} / ${session.total_core_questions}</div><h3>当前部分</h3><ul class="stage-list"><li class="active">${escapeHtml(question?.section || '访谈')}</li></ul><hr style="border:0;border-top:1px solid var(--line);margin:22px 0"><div style="font-size:12px;color:var(--muted);line-height:1.7">参与者：${escapeHtml(session.participant_id)}<br>每轮音频与转写保存在本机</div></aside><div class="chat-shell"><div class="chat-header"><strong>${escapeHtml(question?.section || 'AI访谈')}</strong><span>${question?.is_followup ? '根据上一回答进行澄清' : '连续语音对话 · Qwen动态衔接'}</span></div><div class="messages" id="messages">${messagesHtml}</div><div class="composer continuous-composer"><div class="live-listening"><span class="live-orb waiting" id="liveOrb"></span><div><strong id="continuousStatus">AI正在准备问题…</strong><small id="continuousHint">AI说完后会自动开始聆听</small></div></div><div class="continuous-actions"><button class="button ghost" id="pauseContinuous">暂停聆听</button><button class="button secondary" id="finishTurn" disabled>我说完了</button><button class="button danger" id="leaveInterview">退出访谈</button></div><button class="link-button start-listening-fallback" id="startListeningFallback" hidden>语音没有自动播放？点这里开始回答</button></div></div></section>`;
+}
+
+export function completionTemplate(session) {
+  const safety = session.safety_paused;
+  const demo = session.is_demo;
+  return `<section class="completion"><div class="completion-mark">${safety ? '!' : '✓'}</div><h1>${safety ? '访谈已暂停' : demo ? '演示流程完成' : '访谈已经完成'}</h1><p>${safety ? '系统检测到需要研究人员进一步确认的内容。请联系现场研究人员，程序不会继续自动提问。' : demo ? '刚才已经展示了题库推进、实时倾听回应和动态追问。演示记录不会出现在正式研究后台中。' : '感谢你的参与。录音、转写和回答记录已经保存在本机。本页面不会提供诊断或个人评分。'}</p><button class="button primary" id="doneHome">返回首页</button>${demo ? '<button class="button demo-button" id="againDemo">重新演示</button>' : ''}</section>`;
+}
