@@ -1,0 +1,17 @@
+# Kept on the server only, never in the repository
+data/
+models/
+cache/
+envs/
+logs/
+run/
+tmp/
+tools/bin/
+tools/python/
+tools/venv/
+eval/out/
+.venv/
+venv/
+.mps/
+__pycache__/
+*.pyc

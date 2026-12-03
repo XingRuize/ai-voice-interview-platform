@@ -1,0 +1,332 @@
+[
+ {
+  "id": "qa00",
+  "type": "qa",
+  "q": "How long has the Xeon processor been in use for?",
+  "ref": "June 1998",
+  "src": "sdqa_usa-00000-of-00001_189"
+ },
+ {
+  "id": "qa01",
+  "type": "qa",
+  "q": "Who is the publisher of Cyberpunk 2077?",
+  "ref": "CD Projekt",
+  "src": "sdqa_usa-00000-of-00001_127"
+ },
+ {
+  "id": "qa02",
+  "type": "qa",
+  "q": "When did DC comics first introduce the Guardians of the Universe?",
+  "ref": "July 1960",
+  "src": "sdqa_usa-00000-of-00001_8"
+ },
+ {
+  "id": "qa03",
+  "type": "qa",
+  "q": "When did Count István Tisza de Borosjenő et Szeged die?",
+  "ref": "31 October 1918",
+  "src": "sdqa_usa-00000-of-00001_226"
+ },
+ {
+  "id": "qa04",
+  "type": "qa",
+  "q": "Who runs the Catholic Church?",
+  "ref": "The pope",
+  "src": "sdqa_usa-00000-of-00001_204"
+ },
+ {
+  "id": "qa05",
+  "type": "qa",
+  "q": "When was the Model T Ford introduced?",
+  "ref": "October 1, 1908",
+  "src": "sdqa_usa-00000-of-00001_439"
+ },
+ {
+  "id": "qa06",
+  "type": "qa",
+  "q": "What is the deepest point in the Mediterranean Sea?",
+  "ref": "Calypso Deep",
+  "src": "sdqa_usa-00000-of-00001_518"
+ },
+ {
+  "id": "qa07",
+  "type": "qa",
+  "q": "Who is responsible for maintaining the Taj Mahal?",
+  "ref": "Archaeological Survey of India",
+  "src": "sdqa_usa-00000-of-00001_207"
+ },
+ {
+  "id": "qa08",
+  "type": "qa",
+  "q": "When was Warframe first released?",
+  "ref": "March 2013",
+  "src": "sdqa_usa-00000-of-00001_519"
+ },
+ {
+  "id": "qa09",
+  "type": "qa",
+  "q": "When did the movie The Wizard of Oz come out?",
+  "ref": "1939",
+  "src": "sdqa_usa-00000-of-00001_493"
+ },
+ {
+  "id": "qa10",
+  "type": "qa",
+  "q": "How many Sherlock Holmes stories did Conan Doyle write?",
+  "ref": "56 short stories and four novels",
+  "src": "sdqa_usa-00000-of-00001_484"
+ },
+ {
+  "id": "qa11",
+  "type": "qa",
+  "q": "What was the first film directed by Andrei Tarkovsky?",
+  "ref": "Ivan's Childhood",
+  "src": "sdqa_usa-00000-of-00001_18"
+ },
+ {
+  "id": "qa12",
+  "type": "qa",
+  "q": "When was Comoros founded?",
+  "ref": "1975",
+  "src": "sdqa_usa-00000-of-00001_242"
+ },
+ {
+  "id": "qa13",
+  "type": "qa",
+  "q": "When was Guitar Hero Live first released?",
+  "ref": "October 2015",
+  "src": "sdqa_usa-00000-of-00001_5"
+ },
+ {
+  "id": "qa14",
+  "type": "qa",
+  "q": "What is the difference between a telenovela and a soap opera?",
+  "ref": "run length",
+  "src": "sdqa_usa-00000-of-00001_85"
+ },
+ {
+  "id": "qa15",
+  "type": "qa",
+  "q": "When did Battlestar Galactica first air?",
+  "ref": "1978",
+  "src": "sdqa_usa-00000-of-00001_411"
+ },
+ {
+  "id": "qa16",
+  "type": "qa",
+  "q": "What is the second lightest element in the periodic table?",
+  "ref": "Helium (He)",
+  "src": "sdqa_usa-00000-of-00001_263"
+ },
+ {
+  "id": "qa17",
+  "type": "qa",
+  "q": "When was the Iliad first written down?",
+  "ref": "8th century BC",
+  "src": "sdqa_usa-00000-of-00001_83"
+ },
+ {
+  "id": "qa18",
+  "type": "qa",
+  "q": "When was special relativity developed?",
+  "ref": "1905",
+  "src": "sdqa_usa-00000-of-00001_16"
+ },
+ {
+  "id": "qa19",
+  "type": "qa",
+  "q": "Who old is the Angel Oak in South Carolina?",
+  "ref": "400-500",
+  "src": "sdqa_usa-00000-of-00001_110"
+ },
+ {
+  "id": "qa20",
+  "type": "qa",
+  "q": "Who led the writing of the Universal Declaration of Human Rights?",
+  "ref": "Eleanor Roosevelt",
+  "src": "sdqa_usa-00000-of-00001_44"
+ },
+ {
+  "id": "qa21",
+  "type": "qa",
+  "q": "When was Boeing founded?",
+  "ref": "July 15, 1916",
+  "src": "sdqa_usa-00000-of-00001_410"
+ },
+ {
+  "id": "qa22",
+  "type": "qa",
+  "q": "How many episodes did Monk have?",
+  "ref": "125",
+  "src": "sdqa_usa-00000-of-00001_507"
+ },
+ {
+  "id": "qa23",
+  "type": "qa",
+  "q": "What was the original name of the Golden State Warriors in Philadelphia?",
+  "ref": "Philadelphia Warriors",
+  "src": "sdqa_usa-00000-of-00001_417"
+ },
+ {
+  "id": "qa24",
+  "type": "qa",
+  "q": "What is the largest type of mosquito?",
+  "ref": "Toxorhynchites",
+  "src": "sdqa_usa-00000-of-00001_151"
+ },
+ {
+  "id": "qa25",
+  "type": "qa",
+  "q": "When did Aerosmith write Sweet Emotion?",
+  "ref": "April 1975",
+  "src": "sdqa_usa-00000-of-00001_273"
+ },
+ {
+  "id": "qa26",
+  "type": "qa",
+  "q": "When was the first Tomb Raider published?",
+  "ref": "1996",
+  "src": "sdqa_usa-00000-of-00001_176"
+ },
+ {
+  "id": "qa27",
+  "type": "qa",
+  "q": "When was the Royal Canadian Air Force established?",
+  "ref": "1924",
+  "src": "sdqa_usa-00000-of-00001_217"
+ },
+ {
+  "id": "qa28",
+  "type": "qa",
+  "q": "When was Buffy the Vampire Slayer aired?",
+  "ref": "March 10, 1997",
+  "src": "sdqa_usa-00000-of-00001_91"
+ },
+ {
+  "id": "qa29",
+  "type": "qa",
+  "q": "When was Gus Dur born?",
+  "ref": "7 September 1940",
+  "src": "sdqa_usa-00000-of-00001_135"
+ },
+ {
+  "id": "op00",
+  "type": "open",
+  "q": "How can I use my phone less?",
+  "src": "alpacaeval_test-00000-of-00001_41"
+ },
+ {
+  "id": "op01",
+  "type": "open",
+  "q": "What if the Maya civilization had never mysteriously collapsed?",
+  "src": "alpacaeval_test-00000-of-00001_186"
+ },
+ {
+  "id": "op02",
+  "type": "open",
+  "q": "Hi, I would like to learn to bake challah. Can you give me a recipe for that?",
+  "src": "alpacaeval_test-00000-of-00001_92"
+ },
+ {
+  "id": "op03",
+  "type": "open",
+  "q": "What are the most effective strategies for conflict resolution in the workplace?",
+  "src": "alpacaeval_test-00000-of-00001_138"
+ },
+ {
+  "id": "op04",
+  "type": "open",
+  "q": "What are the primary factors that influence consumer behavior?",
+  "src": "alpacaeval_test-00000-of-00001_137"
+ },
+ {
+  "id": "op05",
+  "type": "open",
+  "q": "My friend's dog just died and they are really sad. How do I comfort them?",
+  "src": "alpacaeval_test-00000-of-00001_127"
+ },
+ {
+  "id": "op06",
+  "type": "open",
+  "q": "What are the differences between plant-based and animal-based protein sources?",
+  "src": "alpacaeval_test-00000-of-00001_134"
+ },
+ {
+  "id": "op07",
+  "type": "open",
+  "q": "What if Alan Turing had not cracked the Enigma code during World War Two?",
+  "src": "alpacaeval_test-00000-of-00001_184"
+ },
+ {
+  "id": "op08",
+  "type": "open",
+  "q": "Hello, I have some falafel, but no tahini to put on them. Can you give me a recipe for making tahini?",
+  "src": "alpacaeval_test-00000-of-00001_38"
+ },
+ {
+  "id": "op09",
+  "type": "open",
+  "q": "Did the dinosaurs really exist?",
+  "src": "alpacaeval_test-00000-of-00001_118"
+ },
+ {
+  "id": "op10",
+  "type": "open",
+  "q": "Pretend to be a character in a post-apocalyptic world. Describe how you survive and the allies you encounter.",
+  "src": "alpacaeval_test-00000-of-00001_158"
+ },
+ {
+  "id": "op11",
+  "type": "open",
+  "q": "How can I increase my productivity while working from home?",
+  "src": "alpacaeval_test-00000-of-00001_132"
+ },
+ {
+  "id": "op12",
+  "type": "open",
+  "q": "What year was the Yamato Battleship built?",
+  "src": "alpacaeval_test-00000-of-00001_50"
+ },
+ {
+  "id": "op13",
+  "type": "open",
+  "q": "Is the United States border open to Canada?",
+  "src": "alpacaeval_test-00000-of-00001_128"
+ },
+ {
+  "id": "op14",
+  "type": "open",
+  "q": "How can you determine if a person is genuinely interested in a conversation or simply being polite?",
+  "src": "alpacaeval_test-00000-of-00001_162"
+ },
+ {
+  "id": "op15",
+  "type": "open",
+  "q": "Did they ever announce the release date for the new Elder Scrolls game?",
+  "src": "alpacaeval_test-00000-of-00001_51"
+ },
+ {
+  "id": "op16",
+  "type": "open",
+  "q": "How do I get better at aiming with my slingshot?",
+  "src": "alpacaeval_test-00000-of-00001_84"
+ },
+ {
+  "id": "op17",
+  "type": "open",
+  "q": "What is some cool music from the nineteen twenties?",
+  "src": "alpacaeval_test-00000-of-00001_3"
+ },
+ {
+  "id": "op18",
+  "type": "open",
+  "q": "Please give me a list of planets in our solar system. I am going to choose which one I want to know more.",
+  "src": "alpacaeval_test-00000-of-00001_70"
+ },
+ {
+  "id": "op19",
+  "type": "open",
+  "q": "What if the Suez Canal had never been constructed?",
+  "src": "alpacaeval_test-00000-of-00001_185"
+ }
+]

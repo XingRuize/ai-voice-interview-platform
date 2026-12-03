@@ -1,0 +1,5 @@
+[vllm.general_plugins]
+sophon_realtime = sophon_realtime:register
+
+[vllm_omni.general_plugins]
+sophon_realtime = sophon_realtime:register

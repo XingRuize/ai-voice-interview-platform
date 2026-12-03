@@ -1,0 +1,17 @@
+{
+ "bc_en.wav": {
+  "script": "嗯。",
+  "spoken_text": "嗯。",
+  "seconds": 0.48
+ },
+ "fragment.wav": {
+  "script": "嗯……这个嘛，我想想。",
+  "spoken_text": "嗯……这个嘛，我想想。",
+  "seconds": 2.71
+ },
+ "interrupt.wav": {
+  "script": "等一下，我想先补充一句，其实我很小的时候就已经有这种感觉了，只是那时候说不清楚。",
+  "spoken_text": "等一下，我想先补充一句，其实我很小的时候就已经有这种感觉了，只是那时候说不清楚。",
+  "seconds": 8.5
+ }
+}

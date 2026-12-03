@@ -1,0 +1,3 @@
+channels: [conda-forge]
+channel_alias: https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud
+pkgs_dirs: [/SMIIPdata3/lh449/full_duoplex/cache/mamba/pkgs]

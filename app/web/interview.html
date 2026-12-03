@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>性别认同经历访谈</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+.shell{min-height:100vh;min-height:100dvh;display:flex;flex-direction:column}
+.top{display:flex;align-items:center;justify-content:space-between;padding:16px clamp(18px,4vw,40px);border-bottom:1px solid var(--line);min-height:66px}
+.wordmark{font-family:var(--serif);font-size:17px;letter-spacing:.1em}
+.wordmark small{font:500 10px var(--sans);letter-spacing:.24em;color:var(--muted);margin-left:10px}
+.stage{flex:1;display:grid;place-items:center;padding:clamp(28px,6vw,64px) 20px}
+.screen{width:min(640px,100%)}
+.lead{color:var(--ink-2);font-size:16px;max-width:34em}
+.pre h1{margin:14px 0}
+.notice{background:var(--wash);border-radius:var(--r-sm);padding:12px 16px;font-size:14px;color:var(--ink-2);margin:18px 0 0}
+.steps{list-style:none;padding:0;margin:30px 0;border-top:1px solid var(--line)}
+.steps li{display:grid;grid-template-columns:46px 1fr;gap:4px 14px;padding:20px 0;border-bottom:1px solid var(--line)}
+.steps .n{font-family:var(--serif);font-size:19px;color:var(--faint);line-height:1.35}
+.steps h3{font:600 15px/1.5 var(--sans);margin-bottom:4px;letter-spacing:.03em}
+.steps p{margin:0;color:var(--ink-2);font-size:14px}
+.steps .check{margin-top:14px;font-size:14px}
+.meter{display:flex;align-items:center;gap:14px;margin-top:14px;flex-wrap:wrap}
+.bars{display:inline-flex;gap:3px;align-items:center;height:24px}
+.bars i{width:3px;border-radius:2px;background:var(--line-2);height:16%;transition:height .1s linear,background .3s}
+.bars.on i{background:var(--accent)}
+.cta{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.live{display:flex;flex-direction:column;align-items:center;text-align:center}
+.progress{width:min(440px,100%);margin-bottom:clamp(30px,8vh,72px)}
+.progress .label{display:flex;justify-content:space-between;font-size:12px;letter-spacing:.16em;color:var(--muted);margin-bottom:10px}
+.ticks{display:flex;gap:4px;list-style:none;margin:0;padding:0}
+.ticks li{flex:1;height:3px;border-radius:2px;background:var(--line);transition:background .6s var(--ease),flex .6s var(--ease)}
+.ticks li.past{background:var(--ink-2)}
+.ticks li.cur{background:var(--accent);flex:2.4}
+.orb{--lv:0;--mic:0;position:relative;width:min(62vw,260px);aspect-ratio:1}
+.orb>i{position:absolute;border-radius:50%;display:block}
+.orb .ring{inset:0;border:1px solid var(--line-2)}
+.orb.listening .ring{animation:breathe 5.5s ease-in-out infinite}
+.orb .halo{inset:-16px;border:1px solid var(--accent);opacity:calc(var(--lv) * .8);transform:scale(calc(.96 + var(--lv) * .08))}
+.orb .mic{inset:9%;border:1.5px solid var(--accent);opacity:calc(.1 + var(--mic) * .9);transform:scale(calc(1 + var(--mic) * .07))}
+.orb .core{inset:21%;background:radial-gradient(circle at 38% 34%,#fff 0,var(--accent-soft) 58%,#d9e6e3 100%);transform:scale(calc(1 + var(--lv) * .24));box-shadow:0 34px 60px -30px rgba(46,94,87,.5)}
+@keyframes breathe{50%{transform:scale(1.04);border-color:var(--faint)}}
+.status{margin-top:clamp(30px,6vh,56px);min-height:80px}
+.status h2{font-size:24px;letter-spacing:.08em}
+.status p{color:var(--muted);font-size:14px;margin-top:8px}
+.foot{display:flex;align-items:center;justify-content:center;gap:22px;margin-top:clamp(20px,5vh,48px);flex-wrap:wrap}
+.micstate{display:inline-flex;align-items:center;gap:10px;font-size:13px;color:var(--muted)}
+.mark{width:58px;height:58px;border-radius:50%;border:1px solid var(--line-2);display:grid;place-items:center;margin:0 auto 26px;color:var(--accent)}
+.mark svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.end h1{margin:12px 0 0}
+.end .lead{margin:16px auto 32px}
+.end .cta{justify-content:center}
+.support h1{margin:12px 0 18px}
+.hotlines{display:grid;gap:12px;margin:28px 0}
+.hot{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:18px 20px;border:1px solid var(--line);border-radius:var(--r);color:inherit;transition:border-color .2s,background .2s}
+.hot:hover{border-color:var(--accent);background:var(--accent-soft)}
+.hot .nm{font-size:15px;color:var(--ink)}
+.hot .nt{font-size:12px;color:var(--muted);margin-top:2px}
+.hot .no{font-family:var(--serif);font-size:24px;letter-spacing:.04em;color:var(--accent);white-space:nowrap}
+.spin{width:44px;height:44px;border-radius:50%;border:1px solid var(--line-2);border-top-color:var(--accent);animation:turn 1.1s linear infinite;margin:0 auto 22px}
+@keyframes turn{to{transform:rotate(360deg)}}
+@media (max-width:560px){.steps li{grid-template-columns:34px 1fr}.hot .no{font-size:20px}.status h2{font-size:21px}}
+</style>
+</head>
+<body>
+<div class="shell">
+<header class="top">
+  <div class="wordmark">访谈<small>INTERVIEW</small></div>
+  <div id="topActions"><button class="btn quiet sm js-logout">退出登录</button></div>
+</header>
+<main class="stage">
+  <section class="screen center" id="s-loading"><div class="spin"></div><p class="muted">正在加载…</p></section>
+
+  <section class="screen pre reveal" id="s-pre" hidden>
+    <div class="eyebrow" id="pfEyebrow">开始之前</div>
+    <h1 id="pfTitle">在开始之前</h1>
+    <p class="lead" id="pfLead"></p>
+    <p class="notice" id="pfNotice" hidden></p>
+    <ol class="steps">
+      <li><span class="n">01</span><div><h3>录音与保密</h3>
+        <p>为了研究分析，访谈中你和访谈员的声音都会被完整录音。录音和文字记录只供研究团队使用，并严格保密。</p>
+        <label class="check"><input type="checkbox" id="consent"><span>我了解并同意本次访谈录音</span></label></div></li>
+      <li><span class="n">02</span><div><h3>安静的环境，最好戴上耳机</h3>
+        <p>请找一个安静、不被打扰的地方。建议佩戴耳机，这样访谈员的声音不会被麦克风收进去，对话会更顺畅。</p></div></li>
+      <li><span class="n">03</span><div><h3>打开麦克风</h3>
+        <p>点击下方按钮，并在浏览器提示时允许使用麦克风。随便说几句话，看到音量条跳动就可以了。</p>
+        <div class="meter"><button class="btn sm" id="btnMic">开启麦克风</button><span class="bars" id="bars"></span><span class="small muted" id="micMsg"></span></div></div></li>
+      <li><span class="n">04</span><div><h3>关于这次访谈</h3>
+        <p>访谈员是一个 AI 语音助手，会按顺序问一些问题，大部分时间在倾听。访谈没有时间限制；不想回答的问题可以直接说“跳过”。你可以随时结束，下次登录会从中断的地方继续。</p></div></li>
+    </ol>
+    <div class="cta"><button class="btn primary" id="btnStart" disabled>开始访谈</button><span class="small muted" id="startHint"></span></div>
+  </section>
+
+  <section class="screen center" id="s-connecting" hidden><div class="spin"></div><p class="lead" style="margin:0 auto">正在连接访谈员…</p></section>
+
+  <section class="screen live" id="s-live" hidden>
+    <div class="progress"><div class="label"><span>访谈进度</span><span class="num" id="progLabel"></span></div><ol class="ticks" id="ticks"></ol></div>
+    <div class="orb" id="orb" aria-hidden="true"><i class="halo"></i><i class="ring"></i><i class="mic"></i><i class="core"></i></div>
+    <div class="status" aria-live="polite"><h2 id="stTitle">访谈员正在说话</h2><p id="stSub">你可以随时打断</p></div>
+    <div class="foot"><span class="micstate"><span class="bars on" id="liveBars"></span>麦克风已开启</span><button class="btn danger sm" id="btnEnd">结束访谈</button></div>
+  </section>
+
+  <section class="screen center" id="s-saving" hidden><div class="spin"></div><p class="lead" style="margin:0 auto">正在保存进度…</p></section>
+
+  <section class="screen center end reveal" id="s-completed" hidden>
+    <div class="mark"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.2 4.2L19 7"/></svg></div>
+    <div class="eyebrow">访谈已完成</div>
+    <h1>谢谢你的分享</h1>
+    <p class="lead">谢谢你愿意花时间讲述自己的经历。所有内容都已安全保存，你现在可以关闭这个页面了。</p>
+    <div class="cta"><button class="btn js-logout">退出登录</button></div>
+  </section>
+
+  <section class="screen center end reveal" id="s-exit" hidden>
+    <div class="mark"><svg viewBox="0 0 24 24"><path d="M6 4h9l3 3v13H6z"/><path d="M9 4v5h6V4"/></svg></div>
+    <div class="eyebrow">进度已保存</div>
+    <h1>先休息一下也很好</h1>
+    <p class="lead">到目前为止的内容都已保存。等你方便的时候重新登录，访谈会从刚才停下的地方继续。</p>
+    <div class="cta"><button class="btn primary js-reload">现在继续</button><button class="btn js-logout">退出登录</button></div>
+  </section>
+
+  <section class="screen center end reveal" id="s-error" hidden>
+    <div class="mark"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 13.7-5.6M20 12a8 8 0 0 1-13.7 5.6"/><path d="M18 3v4h-4M6 21v-4h4"/></svg></div>
+    <div class="eyebrow">连接中断</div>
+    <h1>连接断开了</h1>
+    <p class="lead" id="errLead">别担心，到目前为止的内容和进度都已保存。检查一下网络后，可以重新进入，从中断的地方继续。</p>
+    <div class="cta"><button class="btn primary js-reload">重新进入</button></div>
+  </section>
+
+  <section class="screen center end reveal" id="s-busy" hidden>
+    <div class="eyebrow">请稍候</div>
+    <h1>现在有点忙</h1>
+    <p class="lead">目前同时进行的访谈已经满了。请过几分钟再试一次。</p>
+    <div class="cta"><button class="btn primary js-reload">再试一次</button></div>
+  </section>
+
+  <section class="screen center end reveal" id="s-dup" hidden>
+    <div class="eyebrow">请稍候</div>
+    <h1>访谈已在别处打开</h1>
+    <p class="lead">你的访谈正在另一个窗口或设备上进行。请先关闭那边的页面，再回到这里。</p>
+    <div class="cta"><button class="btn primary js-reload">再试一次</button></div>
+  </section>
+
+  <section class="screen support reveal" id="s-support" hidden>
+    <div class="eyebrow">你并不孤单</div>
+    <h1>谢谢你愿意说出来</h1>
+    <p class="lead">听起来你现在正承受着很多。你的安全和感受比这次访谈更重要，所以今天的访谈先停在这里。你不需要独自面对这些，下面的热线有专业的人随时可以倾听和陪伴你。</p>
+    <div class="hotlines" id="hotlines"></div>
+    <p class="lead">如果你现在有伤害自己的危险，请立即拨打 110 或 120，或者请身边信任的人来陪着你。</p>
+  </section>
+
+  <section class="screen support reveal" id="s-paused" hidden>
+    <div class="eyebrow">访谈已暂停</div>
+    <h1>这次访谈先停在这里</h1>
+    <p class="lead">如需继续访谈，请与研究团队联系。如果你此刻需要有人倾听，下面的热线随时可以拨打。</p>
+    <div class="hotlines" id="hotlines2"></div>
+  </section>
+</main>
+</div>
+<script src="/static/common.js"></script>
+<script src="/static/interview.js"></script>
+</body>
+</html>
