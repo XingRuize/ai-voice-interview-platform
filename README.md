@@ -171,9 +171,22 @@ password, listed in `data/db/my_accounts.txt`; account type 测试账号, alerts
 | `data/recordings/interview_XXXX/session_YYYY/` | `participant.wav` (16 kHz), `interviewer.wav` (24 kHz), `mix_stereo.wav` (L participant / R interviewer), `events.jsonl`. The microphone track is placed by the capture time the page sends with each frame (`interview.js`, `capture-worklet.js`, `recorder.participant`), so a network stall delays frames without shifting the track; pages from before 2026-12-08 send none and are placed by arrival time |
 | `data/exports/` | Zip files produced by the admin export button |
 | `backups/` | `hourly/` database copies (48), `nightly/` full copies of data and code (30), `status.json`: see Backups |
+| `data/github/` | `id_ed25519` (the key that pushes the published repository; it is on the SSH keys of a GitHub account, so it can push to every repository of that account, and like the rest of `data/` anyone on the server can read it: remove it on GitHub when it is no longer needed), `known_hosts` (github.com, checked against api.github.com/meta) |
+| `tmp/gh_publish/repo/` | The published copy of this folder (GitHub `XingRuize/ai-voice-interview-platform`): see Publishing below |
 | `models/` | Sophon-Realtime-32B-Flash-4bit, Qwen3-ASR-0.6B-hf, Sage-Interaction (evaluated, not used) |
 | `eval/REPORT.md` | Sage vs Sophon evaluation |
 | `logs/` | `app.log` (backend), `app.out` (web server), engine logs, `gpu_guard.log` |
+
+Publishing (only when asked): the repository is the copy in `tmp/gh_publish/repo`, refreshed from this folder with
+
+```
+rsync -a --delete --exclude=.git --exclude=/archive_original_main --exclude=/.gitignore --exclude=/.gitmodules --exclude-from=tmp/gh_publish/repo/.gitignore ./ tmp/gh_publish/repo/
+cd tmp/gh_publish/repo && git -c safe.directory='*' add -A && git -c safe.directory='*' status --short
+```
+
+Check that nothing from `data/`, `backups/` or `logs/` is listed (the tunnel credentials and the push key are in `data/`),
+commit, then `git -c safe.directory='*' push origin main`. The server reaches GitHub only over SSH (HTTPS times out); the
+repository's `core.sshCommand` uses the key and `known_hosts` in `data/github/`.
 
 ## How an interview runs
 
