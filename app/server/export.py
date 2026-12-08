@@ -4,7 +4,7 @@ from .config import EXPORT_DIR
 
 BOM = chr(0xFEFF)   # so Excel opens the CSV files as UTF-8
 STATUS_ZH = {"not_started": "未开始", "in_progress": "进行中", "completed": "已完成", "stopped_safety": "已因安全原因终止"}
-END_ZH = {"completed": "访谈完成", "participant_exit": "参与者主动结束", "disconnected": "连接断开", "safety_stop": "因安全风险终止", "server_error": "服务器错误"}
+END_ZH = {"completed": "访谈完成", "participant_exit": "参与者主动结束", "disconnected": "连接断开", "safety_stop": "因安全风险终止", "server_error": "服务器错误", "silence_pause": "长时间无回应，已暂停"}
 
 README = ("metadata.csv：每次会话一行（参与者信息、时间、结束原因、录音文件夹）。\nincidents.csv：安全事件。\n"
           "每个会话文件夹：mix_stereo.wav（左声道为参与者，右声道为访谈员，24kHz）、participant.wav（16kHz）、interviewer.wav（24kHz）、events.jsonl（时间线事件）。\n"

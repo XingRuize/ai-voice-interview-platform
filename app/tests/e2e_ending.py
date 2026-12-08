@@ -1,7 +1,8 @@
-"""Ending test against the live platform: the interview resumes at item 13 for a test account, then
-  E. the participant answers item 13, answers item 14 soon after it is asked (1 s), and says "好的，谢谢，再见" over the
-     goodbye. The interview must end on that first goodbye (no second one), the end page must follow the goodbye within
-     about 1.5 s, and neither item 14 nor the goodbye may ask again for additions or invite later contact.
+"""Ending test against the live platform: the interview resumes at the closing item (13: additions and feedback in one
+question) for a test account, then
+  E. the participant answers the closing question soon after it is asked (1 s) with an addition and feedback, and says
+     "好的，谢谢，再见" over the goodbye. The closing question must be asked once, the interview must end on that first
+     goodbye (no second one), the end page must follow the goodbye within about 1.5 s, and nothing may invite later contact.
 usage: python app/tests/e2e_ending.py --user test_p5"""
 import argparse, asyncio, json, re, sqlite3, struct, sys, time
 from collections import deque
@@ -31,6 +32,7 @@ NOTES = chr(10).join(["第2项（称呼）：小雨",
                       "第6项（告诉他人与父母）：最先告诉了室友，父母还不知道。",
                       "第11项（激素治疗与手术）：正在服用雌二醇，还没有做手术。"])
 LATER = re.compile("以后|随时|再联系|联系我|下次|再聊")
+CLOSING = re.compile("补充|反馈|感受|想说|想对")
 
 async def run(a):
     assert a.user.startswith("test_"), "test accounts only"
@@ -87,8 +89,9 @@ async def run(a):
                 if S["audio"] and time.time() > S["play_end"] + quiet: return
                 await asyncio.sleep(0.05)
 
-        async def say(name):
+        async def say(name, *more):                                       # more clips follow after a 0.4 s pause
             x = load16(name)
+            for m in more: x = np.concatenate([x, np.zeros(6400, np.float32), load16(m)]); name += "+" + m
             for i in range(0, len(x), 1600): frames.append(np.pad(x[i:i + 1600], (0, max(0, 1600 - len(x[i:i + 1600])))))
             t = time.time(); log("-> says %s (%.1fs)" % (name, len(x) / 16000))
             while frames and not S["ended"]: await asyncio.sleep(0.05)
@@ -97,13 +100,11 @@ async def run(a):
         while not S["ready"] and not S["ended"]: await asyncio.sleep(0.1)
         await wait_done(limit=60)                                       # resume greeting
         t = await say("participant_01.wav")                             # ready to go on
-        await wait_start(t); await wait_done()                          # item 13 question
+        await wait_start(t); await wait_done(quiet=1.0)                 # closing question: answer soon (sentence pauses inside a reply reach 0.75 s)
         log("   item now %s" % S["item"])
-        t = await say("participant_13.wav")
-        await wait_start(t); await wait_done(quiet=1.0)                 # item 14 question: answer soon (sentence pauses inside a reply reach 0.75 s)
         t_q = time.time()
         q_audio = sum(d for w, d, _ in S["audio"] if t < w < t_q)
-        t_fb = await say("participant_14.wav"); t_fb_end = time.time()
+        t_fb = await say("participant_13.wav", "participant_14.wav"); t_fb_end = time.time()
         g0 = await wait_start(t_fb_end)
         if g0:
             log("   goodbye began %.2fs after the participant stopped" % (g0 - t_fb_end))
@@ -130,8 +131,9 @@ async def run(a):
     before = [tx for t, sp, _, tx in rows if sp == "interviewer" and fb and t < fb[0]]
     check("E exactly one interviewer reply after the feedback", len(after) == 1, "%d replies: %s" % (len(after), after))
     q14 = before[-1] if before else ""
-    log("   item 14 question: %.1f s of audio, %d chars" % (q_audio, len(q14)))
-    check("E item 14 does not ask again for additions", "补充" not in q14, q14)
+    log("   closing question: %.1f s of audio, %d chars" % (q_audio, len(q14)))
+    asks = [x for x in before if CLOSING.search(x or "")]
+    check("E the closing question is asked once and ends the turn", len(asks) == 1 and q14.rstrip().endswith(("？", "?")), asks)
     bad = [x for x in [q14] + after if LATER.search(x or "")]
     check("E no invitation to later contact", not bad, str(bad))
     ev = [json.loads(l).get("kind") for l in open(rd + "/events.jsonl", encoding="utf-8")]

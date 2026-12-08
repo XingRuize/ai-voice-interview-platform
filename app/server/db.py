@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS interviews (
 );
 CREATE TABLE IF NOT EXISTS sessions (
   id INTEGER PRIMARY KEY, interview_id INTEGER NOT NULL REFERENCES interviews(id),
-  started_at REAL NOT NULL, ended_at REAL, end_reason TEXT,   -- completed | participant_exit | disconnected | server_error | safety_stop
+  started_at REAL NOT NULL, ended_at REAL, end_reason TEXT,   -- completed | participant_exit | silence_pause | disconnected | server_error | safety_stop
   start_item INTEGER, end_item INTEGER, duration_s REAL, rec_dir TEXT, client TEXT
 );
 CREATE TABLE IF NOT EXISTS turns (

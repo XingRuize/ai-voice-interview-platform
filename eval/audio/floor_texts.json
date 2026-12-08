@@ -1,0 +1,17 @@
+{
+ "cut_in_brief.wav": {
+  "script": "其实我觉得，",
+  "spoken_text": "其实我觉得，",
+  "seconds": 1.34
+ },
+ "wait_ask.wav": {
+  "script": "嗯，让我想一想。",
+  "spoken_text": "嗯，让我想一想。",
+  "seconds": 1.64
+ },
+ "unfinished.wav": {
+  "script": "我觉得最开始是在初中的时候，因为",
+  "spoken_text": "我觉得最开始是在初中的时候，因为",
+  "seconds": 3.96
+ }
+}

@@ -9,11 +9,15 @@ what=${2:-all}
 engine_up() { curl -sf -m 3 localhost:$SOPHON_PORT/health >/dev/null; }
 app_up() { curl -sf -m 3 -o /dev/null localhost:$APP_PORT/; }
 
+# SOPHON_SEG_*: the talker speaks a reply in segments of about 6-9 s of text (sentence end after 6 s, else a comma by 9 s),
+# each with a fresh context. With the plugin default (25 s) it often stopped a reply of about 90 characters after 12-16 s,
+# so a question at its end was never spoken (tmp/sim/say_trunc_probe.py: 8 of 12 before, 0 of 10 with these values).
 start_engine() {
   engine_up && { echo "engine: already running"; return; }
   touch $PROJ/run/release_$GPU                      # tell the GPU guard to leave this GPU to the engine
   python3 $PROJ/tools/gpu_guard.py release $GPU >/dev/null 2>&1
   cd $FLASH && CUDA_HOME=$PROJ/envs/cuda130 PATH=$PROJ/envs/cuda130/bin:$PATH MODEL_DIR=$PROJ/models/Sophon-Realtime-32B-Flash-4bit \
+    SOPHON_SEG_SEEK_S=${SOPHON_SEG_SEEK_S:-6} SOPHON_SEG_FORCE_S=${SOPHON_SEG_FORCE_S:-9} \
     CONFIG=sophon_l20.yaml GPU=$GPU PORT=$SOPHON_PORT bash start.sh
 }
 start_app() {
@@ -33,7 +37,9 @@ stop_app() {
   for i in $(seq 1 15); do app_up || break; sleep 1; done
   echo "app: stopped"
 }
-stop_engine() { cd $FLASH && bash stop.sh; }
+# the app (its speech recognizer) is a client of the engine GPU MPS server, and MPS does not shut down while a client is
+# attached (stop.sh then waits in 5-minute retries): stop the app first
+stop_engine() { app_up && { echo "app: stopping it first (it uses the engine GPU through MPS)"; stop_app; }; cd $FLASH && bash stop.sh; }
 status() {
   engine_up && echo "engine: up (port $SOPHON_PORT, GPU $GPU)" || echo "engine: down"
   app_up && echo "app: up (127.0.0.1:$APP_PORT)" || echo "app: down"
@@ -42,7 +48,8 @@ status() {
 case $1 in
   start) [ $what != app ] && start_engine; [ $what != engine ] && start_app ;;
   stop) [ $what != engine ] && stop_app; [ $what != app ] && stop_engine ;;
-  restart) bash "$0" stop $what; sleep 3; bash "$0" start $what ;;
+  restart) a=0; [ $what = engine ] && app_up && a=1          # restart engine: the app is stopped with it, so start it again
+           bash "$0" stop $what; sleep 3; bash "$0" start $what; [ $a = 1 ] && bash "$0" start app ;;
   status) status ;;
   *) echo "usage: $0 start|stop|restart|status [engine|app]" ;;
 esac

@@ -37,12 +37,13 @@ class VllmOmniAdapter:
         self._closed = False
         self._acks: dict = {}                 # session.update event_id -> future (ok, error)
 
-    async def start(self, *, instructions: str, voice: str, lang: str, tools: list, history: list) -> None:
+    async def start(self, *, instructions: str, voice: str, lang: str, tools: list, history: list, extra: dict | None = None) -> None:
         self.ws = await websockets.connect(self.url, max_size=None, compression=None, open_timeout=15)
         self.cfg = {"modalities": ["audio", "text"], "input_audio_format": "pcm_f32le", "output_audio_format": "pcm16", "voice": voice,
                     "instructions": instructions,
                     "turn_detection": {"type": "server_vad", "threshold": 0.5, "silence_duration_ms": 500, "min_speech_duration_ms": 250, "prefix_padding_ms": 300},
                     "extra_body": {"auto_response": True, "language": lang, "tools": tools, "tool_mode": "client", "bridge_key": self.key, "history": history}}
+        self.cfg["extra_body"].update(extra or {})
         await self.ws.send(json.dumps({"type": "session.update", "session": self.cfg}))
         while True:
             e = json.loads(await asyncio.wait_for(self.ws.recv(), 30))
@@ -83,6 +84,16 @@ class VllmOmniAdapter:
             log.warning("say failed: %s", e)
             return False
 
+    async def said(self, text: str) -> bool:
+        """This line was played to the user by the client itself (a recorded clip): it answers what the user said before it, so
+        the engine gives that speech no reply of its own (as after a say), and keeps the line in the conversation history."""
+        try:
+            async with self._http.post(f"{self.bridge_url}/bridge/{self.key}/said", json={"text": text}, timeout=aiohttp.ClientTimeout(total=10)) as r:
+                return r.status == 200
+        except Exception as e:  # noqa: BLE001
+            log.warning("said failed: %s", e)
+            return False
+
     async def tool_result(self, call_id: str | None, output: str, speak: bool = True) -> bool:
         try:
             async with self._http.post(f"{self.bridge_url}/bridge/{self.key}/result", json={"call_id": call_id, "output": output, "speak": speak},
@@ -109,6 +120,8 @@ class VllmOmniAdapter:
                     await self.q.put({"t": "done", "rid": rid, "status": (e.get("response") or {}).get("status", "completed")})
                 elif t == "audio.cancelled":
                     await self.q.put({"t": "cancel"})
+                elif t in ("input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped"):
+                    await self.q.put({"t": "speech", "on": t.endswith("started")})    # the engine (its own VAD) hears the user
                 elif t == "session.updated":
                     fut = next((f for f in self._acks.values() if not f.done()), None)
                     if fut is not None: fut.set_result((True, None))
@@ -144,6 +157,10 @@ class VllmOmniAdapter:
             t.cancel()
         try:
             if self.ws is not None:
+                # close the engine session explicitly: a bare websocket close parks it, and its max_sessions slot, for
+                # idle_ttl_s (5 min) waiting for a reconnect that never comes
+                await asyncio.wait_for(self.ws.send(json.dumps({"type": "session.close"})), 2)
+                await asyncio.sleep(0.2)
                 await self.ws.close()
         except Exception:  # noqa: BLE001
             pass

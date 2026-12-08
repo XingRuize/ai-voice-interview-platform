@@ -11,11 +11,17 @@ stops at that moment. So every 32 ms chunk is scored by Silero VAD (speech or no
   - otherwise: audio passes from a chunk scored P_OPEN or more until the score stays under P_KEEP for HANG_MS; everything
     else is turned down 30 dB, so noise neither starts nor prolongs a turn.
 Silero scores depend on what came before: rustling after speech scored up to 0.47 in a test session (0.1-0.3 typically),
-real speech scores above 0.9 within a chunk or two, hence P_OPEN 0.6.
+real speech scores above 0.9 within a chunk or two, hence P_OPEN 0.6. A word as short as 对 (0.4 s) is the exception: it
+scores 0.3-0.8 depending on where it falls on the 32 ms grid, and is often turned down (or only its end passes, too little
+for the engine to hear). Such sounds are not judged here: the gate reports each frame as audible (may be speech: Silero
+speech, or outside interviewer speech anything above the level threshold), keeps HISTORY frames for rescore, and the
+interview passes on a short sound the engine did not hear if its transcript has words and rescore rates it P_SHORT or more
+(interview._short_answer).
 The level threshold follows the background (clearly non-speech chunks only, rising slowly) but never exceeds MAX_THR:
 an earlier version let long rustling raise it above normal speech level (median chunk level 0.045 in real sessions,
 0.02 in the test voices), and the answer of the participant was then discarded while the interviewer talked.
 """
+from collections import deque
 import numpy as np
 import onnxruntime as ort
 from .config import PROJ
@@ -35,6 +41,8 @@ P_NOISE = 0.15        # only chunks scored below this update the background leve
 MUTE_GAIN = 0.03      # non-speech outside interviewer speech is turned down 30 dB (below the engine threshold) rather than
                       # zeroed, so a word onset Silero recognises a chunk late is still faintly there
 MAX_HOLD = 30         # browser frames (about 100 ms each) held at most; older ones go out as silence
+HISTORY = 40          # browser frames kept with the Silero state before each, so a short sound can be scored again (rescore)
+P_SHORT = 0.3         # a short sound the engine did not get counts as speech if rescored this high (and its transcript has words)
 _sess = None
 
 
@@ -52,7 +60,9 @@ class BargeInGate:
         self.sr = np.array(16000, np.int64); self.rem = np.zeros(0, np.float32)
         self.noise = 0.003; self.voiced = 0; self.gap = 0; self.open = False; self.since_speech = 10 ** 6
         self.hold = []; self.holding = False
+        self.speech = False; self.audible = False; self.thr = MIN_RMS   # read by the interview
         self.stats = {"dropped": 0, "interrupt": 0, "muted_frames": 0}
+        self.hist = deque(maxlen=HISTORY)       # (frame, Silero state, context, remainder) before each frame
 
     def _detect(self, x):
         """Update the detectors with one frame. Returns True if audio should pass (speech in or just before this frame)."""
@@ -68,7 +78,8 @@ class BargeInGate:
             elif self.open:
                 self.since_speech += 32
                 if self.since_speech >= HANG_MS: self.open = False
-            if p >= P_SPEECH and r > max(MIN_RMS, min(K_NOISE * self.noise, MAX_THR)):
+            self.thr = max(MIN_RMS, min(K_NOISE * self.noise, MAX_THR))
+            if p >= P_SPEECH and r > self.thr:
                 self.voiced += 32; self.gap = 0
             elif self.voiced:
                 self.gap += 32
@@ -80,7 +91,10 @@ class BargeInGate:
     def feed(self, x, floor):
         """x: one float32 16 kHz frame from the browser; floor: the interviewer is speaking (or about to).
         Returns (frames for the engine, in order; interrupt) -- interrupt: stop the interviewer playback now."""
+        self.hist.append((x, self.state, self.ctx, self.rem))   # replaced, never changed in place: no copies needed
         speech = self._detect(x)
+        self.speech = speech
+        self.audible = speech or (not floor and float(np.sqrt(np.mean(x * x))) > self.thr)
         if floor and self.voiced and not self.holding:
             self.holding = True
         if self.holding:
@@ -102,3 +116,26 @@ class BargeInGate:
             if np.sqrt(np.mean(x * x)) > MIN_RMS: self.stats["muted_frames"] += 1
             return [x * MUTE_GAIN], False
         return [x], False
+
+    def history(self, frames):
+        """The last `frames` browser frames with the Silero state before them, for rescore (call from the audio thread)."""
+        h = list(self.hist)[-frames:]
+        if not h: return None
+        _, state, ctx, rem = h[0]
+        return state, ctx, np.concatenate([rem] + [f for f, _, _, _ in h])
+
+
+def rescore(snapshot):
+    """Silero's highest score for a sound once it has ended, independent of where it fell on the 32 ms grid: scored again from
+    the state before it (what came before matters to Silero) at 8 positions on the grid. A word as short as 对 scores 0.3-0.8
+    in the live stream depending on the grid position and 0.5-0.8 here; noise bursts the recognizer took for 好 scored under 0.1.
+    Safe to run in a worker thread (own state; onnxruntime sessions take concurrent runs)."""
+    if snapshot is None: return 0.0
+    state, ctx, a = snapshot; sess = _silero(); sr = np.array(16000, np.int64); best = 0.0
+    for off in range(0, CHUNK, 64):
+        st, cx, x = state, ctx, a[off:]
+        for i in range(len(x) // CHUNK):
+            f = x[i * CHUNK:(i + 1) * CHUNK]
+            out, st = sess.run(None, {"input": np.concatenate([cx, f])[None, :], "state": st, "sr": sr})
+            cx = f[-64:]; best = max(best, float(out[0][0]))
+    return best

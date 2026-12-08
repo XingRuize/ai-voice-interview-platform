@@ -16,6 +16,12 @@ sophon_realtime = "sophon_realtime:register"
 [project.entry-points."vllm.general_plugins"]
 sophon_realtime = "sophon_realtime:register"
 
+[project.entry-points."vllm.platform_plugins"]
+sophon_nvml_fallback = "sophon_realtime.nvml_fallback:vllm_platform"   # engine start when NVML is broken (see nvml_fallback.py)
+
+[project.entry-points."vllm_omni.platform_plugins"]
+sophon_nvml_fallback = "sophon_realtime.nvml_fallback:omni_platform"
+
 [tool.setuptools.packages.find]
 include = ["sophon_realtime*"]
 

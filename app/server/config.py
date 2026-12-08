@@ -22,13 +22,18 @@ SOPHON_HTTP = f"http://127.0.0.1:{SOPHON_PORT}"
 SOPHON_VOICE = os.environ.get("SOPHON_VOICE", "chelsie")
 ASR_MODEL = PROJ / "models" / "Qwen3-ASR-0.6B-hf"
 
-MAX_CONCURRENT_INTERVIEWS = 2
+MAX_CONCURRENT_INTERVIEWS = 1          # the voice engine serves one conversation smoothly; others wait in line (waitlist.py)
 SESSION_COOKIE = "fd_session"
 SESSION_TTL_S = 12 * 3600
 
 SR_IN = 16000      # browser -> server, participant microphone
 SR_OUT = 24000     # model speech
 FRAME_S = 0.1
+# interviewer speech starts playing this long after its first chunk arrives (and again after the queue has run dry): the
+# jitter buffer. The engine sends a reply in chunks that grow (0.16 s, 0.32 s, 0.64 s ...); early ones often arrive 50-150 ms
+# after the one before has played, and the engine is late now and then mid-reply too. With 0.3 s, 87% of the replies of
+# sessions 60-87 would have played without a break (11% before). Sent to the browser in the ready message.
+PLAYOUT_DELAY_S = 0.3
 
 for d in (DB_PATH.parent, REC_DIR, EXPORT_DIR, LOG_DIR):
     d.mkdir(parents=True, exist_ok=True)

@@ -40,6 +40,7 @@ SPEC_AT = float(os.environ.get("SOPHON_SPEC_AT", "0.05"))       # after this muc
 RES_TIMEOUT = float(os.environ.get("SOPHON_RES_TIMEOUT", "15"))  # an append not confirmed by the framework within this time is rolled back (and a reply resent)
 SPEC_MIN_SPEECH = float(os.environ.get("SOPHON_SPEC_MIN_SPEECH", "0.3"))   # only draft speculatively once the user has spoken this long (s)
 MERGE_WINDOW = float(os.environ.get("SOPHON_MERGE_WINDOW", "2.0"))
+SAY_GAP = float(os.environ.get("SOPHON_SAY_GAP", "0.6"))           # a say queued while the user has a turn open is spoken after this much silence, as the answer to that turn
 FALLBACK_S = float(os.environ.get("SOPHON_TURN_FALLBACK", "2.0"))
 RETRY_MAX = int(os.environ.get("SOPHON_RETRY_MAX", "3"))     # resends of a refused reply append
 IGNORE_SHORT = os.environ.get("SOPHON_IGNORE_SHORT", "0") == "1"     # on fallback, ignore short backchannels (default off: leave it to the model; fallback replies as usual)
@@ -93,6 +94,7 @@ BC_WINDOW = float(os.environ.get("SOPHON_BC_WINDOW", "4.0"))         # ... and t
 LEAD_TRIM = float(os.environ.get("SOPHON_LEAD_TRIM", "1.0"))           # drop up to this much leading silence from each spoken reply (s); 0 disables
 MIN_RELEASE_AFTER = float(os.environ.get("SOPHON_MIN_RELEASE_AFTER", "1.0"))  # ... applied only after this much user speech (long turns breathe mid-sentence; short ones answer at once)
 HIST_TURNS = int(os.environ.get("SOPHON_HIST_TURNS", "8"))
+SAID_QUIET_MS = 300          # bridge /said: the user counts as talking again with less silence than this at the end of their turn
 HIST_SEC = float(os.environ.get("SOPHON_HIST_SEC", "120"))
 LET = "ABCDEFGHIJ"
 TURN_Q = {"zh": ("用户现在处于什么话轮状态？", ["话说完了，可以接话", "句子没说完，还在继续", "简短附和，不是要接话", "还在组织语言，或要求先等一下"]),
@@ -430,12 +432,23 @@ class SophonBuffer(PcmAppendBuffer):
                 p = {"audio": base64.b64encode(np.zeros(SR // 10, np.float32).tobytes()).decode(), "format": "pcm_f32le", "sample_rate_hz": SR,
                      "is_speech": True, "sophon_kind": "bind", "sophon_buf": id(self), "lang": self.lang}
                 return self._res(operation_id, p)
-            if self.say_q and self.speech_ms == 0 and allow_emit and not self.reservations and not self.inflight_t and self._quiet_out():
-                text = self.say_q.pop(0); self.prev_user = None; self.t_reply = time.monotonic()
+            # A queued say is the next thing said, and it answers whatever the user said before it: that turn gets no reply,
+            # speculative draft or resume of its own (before, a greeting said just before the intro got a reply of its own too).
+            if self.say_q and self.spec_id is not None:
+                self.owner_drop(self.spec_id); self.spec_id = None
+            if (self.say_q and (self.speech_ms == 0 or self.silence_ms >= SAY_GAP * 1000) and allow_emit and not self.reservations
+                    and not self.inflight_t and self._quiet_out()):
+                text = self.say_q.pop(0)
+                if self.speech_ms > 0:
+                    logger.info("sophon say: answers the user turn before it (%.1fs of speech)", self.speech_ms / 1000)
+                    self._reset_turn()
+                self.prev_user = None; self.t_reply = time.monotonic()
                 p = {"audio": base64.b64encode(np.zeros(SR // 10, np.float32).tobytes()).decode(), "format": "pcm_f32le", "sample_rate_hz": SR,
                      "is_speech": True, "sophon_kind": "reply", "sophon_buf": id(self), "lang": self.lang, "say": text}
                 logger.info("sophon say: emitted (%d chars)", len(text))
                 return self._res(operation_id, p)
+            if self.say_q:
+                return None
             if self.tool_followup and self.speech_ms == 0 and allow_emit and not self.reservations and not self.inflight_t:
                 self.tool_followup = False; self.prev_user = None; self.t_reply = time.monotonic()
                 p = {"audio": base64.b64encode(np.zeros(SR // 10, np.float32).tobytes()).decode(), "format": "pcm_f32le", "sample_rate_hz": SR,
@@ -678,6 +691,16 @@ def _resample(a, sr_in, sr_out):
 
 
 # ---------------------------------------------------------------- plugin
+def _bad_word_ids(tok, words):
+    """Token ids of banned phrases, for SamplingParams._bad_words_token_ids (vLLM blocks the last token of a phrase when
+    the tokens before it have just been generated)."""
+    ids = []
+    for w in words or ():
+        t = tok.encode(w, add_special_tokens=False)
+        if t and t not in ids: ids.append(t)
+    return ids
+
+
 class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
     plugin_id = "sophon-realtime"
     projects_intermediate_outputs = True
@@ -691,7 +714,7 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
         self._spec_pending: dict[str, str] = {}              # speculative replies released/dropped before being planned: spec_id -> "release"/"drop"
         self._spec_lock = threading.Lock()
         self._keys: dict[str, SophonBuffer] = {}
-        self.bridge = _bridge.Bridge(self._bridge_result, self._bridge_say)
+        self.bridge = _bridge.Bridge(self._bridge_result, self._bridge_say, self._bridge_said)
         self._orphan_say: dict = {}                  # bridge key -> [first time, [texts]] for says that arrived before the session bound
         try:
             self.bridge.start()                      # listen from the start: a say may come before any reply
@@ -730,14 +753,34 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
     def runtime_config_for_update(self, config, current):
         eb = config.extra_body if isinstance(config.extra_body, Mapping) else {}
         tools = eb.get("tools") if eb.get("tools") is not None else getattr(config, "tools", None)
-        return {"instructions": config.instructions, "temperature": config.temperature, "max_tokens": config.max_tokens,
+        rc = {"instructions": config.instructions, "temperature": config.temperature, "max_tokens": config.max_tokens,
                 "tools": _tools.normalize_tools(tools), "tool_mocks": eb.get("tool_mocks") if isinstance(eb.get("tool_mocks"), Mapping) else {},
                 "voice": config.voice or "chelsie", "lang": str(eb.get("language") or "zh")[:2],
                 # per-session turn-taking knobs (optional): fallback after this much silence; minimum pause before speaking,
                 # applied only once the user has spoken at least min_release_after_s
                 "tool_mode": "client" if eb.get("tool_mode") == "client" else "mock", "bridge_key": eb.get("bridge_key") if isinstance(eb.get("bridge_key"), str) else None,
                 "history": eb.get("history") if isinstance(eb.get("history"), list) else [],
-                "turn_fallback_s": eb.get("turn_fallback_s"), "min_release_s": eb.get("min_release_s"), "min_release_after_s": eb.get("min_release_after_s")}
+                # [full_duoplex project] the client keeps the conversation itself and sends it as text in "history" (with its
+                # guidance for this turn last): the session's own record of past turns (audio) is then not shown to the model.
+                # The record is still kept: barge-in and resume bookkeeping use it.
+                "client_history": bool(eb.get("client_history")),
+                "turn_fallback_s": eb.get("turn_fallback_s"), "min_release_s": eb.get("min_release_s"), "min_release_after_s": eb.get("min_release_after_s"),
+                # phrases a reply may not contain (e.g. stretches of the previous reply, against verbatim repetition)
+                "avoid": [w for w in eb.get("avoid") if isinstance(w, str) and 2 <= len(w) <= 40][:100] if isinstance(eb.get("avoid"), list) else []}
+        # turn-taking knobs take effect at once on the live session. plan_append applies them only at the next reply append,
+        # which made every change (question / statement fallback, the short-answer nudge) one turn late.
+        buf = getattr(self, "_keys", {}).get(rc["bridge_key"]) if rc["bridge_key"] else None
+        if buf is not None:
+            try:
+                with buf.lock:
+                    old = buf.fb_s
+                    if rc["turn_fallback_s"] is not None: buf.fb_s = float(rc["turn_fallback_s"])
+                    if rc["min_release_s"] is not None: buf.minrel_s = float(rc["min_release_s"])
+                    if rc["min_release_after_s"] is not None: buf.minrel_after_s = float(rc["min_release_after_s"])
+                if buf.fb_s != old: logger.info("sophon duplex: turn fallback now %.1fs (session.update)", buf.fb_s)
+            except (TypeError, ValueError):
+                logger.warning("sophon duplex: bad turn-taking values in session.update")
+        return rc
 
     def configure_sampling_params(self, *, runtime_config, defaults):
         params = copy.deepcopy(defaults)
@@ -796,6 +839,14 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
             raise DuplexRuntimeConfigError("Sophon duplex needs user audio")
         buf = self._bufs.get(payload.get("sophon_buf"))
         kind = payload.get("sophon_kind") or "reply"
+        p0 = sampling_params[0] if isinstance(sampling_params, (tuple, list)) else sampling_params
+        if p0 is not None:          # banned phrases apply to model replies only: never to turn checks, verbatim says or tool follow-ups
+            av = runtime_config.get("avoid") if kind == "reply" and payload.get("say") is None and not payload.get("tool_followup") else None
+            # token ids are set here, so the ban does not depend on the path a turn request takes (resumable requests are built
+            # without vLLM turning bad_words into token ids), and vLLM adds no space-prefixed variants (twice as many entries,
+            # past its limit of 128). The ban is on tokens: the model can still spell the same words with other tokens.
+            p0.bad_words = None
+            p0._bad_words_token_ids = (_bad_word_ids(self.tok, av) or None) if av and self.tok is not None else None
         if buf is not None and fence is not None:
             with buf.lock: buf.last_turn = max(buf.last_turn or 0, int(getattr(fence, "turn_id", 0)))
         lang = runtime_config.get("lang") or "zh"
@@ -850,10 +901,11 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
             if isinstance(m, Mapping) and m.get("role") in ("user", "assistant") and isinstance(m.get("text"), str) and m["text"].strip():
                 msgs.append({"role": m["role"], "content": m["text"]})
         audios = []
+        past = [] if runtime_config.get("client_history") else (buf.history if buf else [])     # turns shown to the model
         if payload.get("say") is not None:
             # say: the thinker is constrained to write exactly this text (one allowed choice), so the talker speaks it in the session voice
             text = str(payload["say"])
-            for h in (buf.history if buf else []): self._hist(h, msgs, audios)
+            for h in past: self._hist(h, msgs, audios)
             p0 = sampling_params[0] if isinstance(sampling_params, (tuple, list)) else sampling_params   # stage-0 params of this request
             if p0 is not None:
                 p0.structured_outputs = StructuredOutputsParams(choice=[text])
@@ -890,14 +942,14 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
         if said is not None and buf is not None and buf.history and buf.history[-1].get("user") is not None:
             # resume: the last reply was cut by a back-channel. Drop that entry and use the words already spoken as the start of the assistant turn, so the model simply continues
             entry = buf.history[-1]
-            for h in buf.history[:-1]: self._hist(h, msgs, audios)
+            for h in past[:-1]: self._hist(h, msgs, audios)
             msgs.append({"role": "user", "content": "<|audio|>"}); audios.append((entry["user"], SR))
             info = {"kind": "reply", "buf": buf, "user": entry["user"], "a_audio": [], "a_text": "", "t_plan": time.monotonic(),
                     "spec": False, "released": True, "dropped": False, "held": [], "resume_entry": entry, "said": said}
             self._reqs[request_id] = info; buf.prev_rid = request_id
             logger.info("sophon duplex resume request=%s hist=%d said=%r", request_id, len(buf.history), said[-60:])
             return DuplexAppendPlan(prompt={"prompt": self._render(msgs, tools) + said, "multi_modal_data": {"audio": audios}, "additional_information": addl})
-        for h in (buf.history if buf else []): self._hist(h, msgs, audios)
+        for h in past: self._hist(h, msgs, audios)
         images = []
         if payload.get("image"):
             try:
@@ -925,7 +977,8 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
             self._reqs[request_id] = info
         if buf is not None and info["released"]:
             buf.prev_rid = request_id
-        logger.info("sophon duplex reply request=%s hist=%d user_sec=%.1f image=%d", request_id, len(buf.history) if buf else 0, audio.size / SR, len(images))
+        logger.info("sophon duplex reply request=%s hist=%d shown=%d client_msgs=%d user_sec=%.1f image=%d", request_id, len(buf.history) if buf else 0,
+                    len(past), len(runtime_config.get("history") or ()), audio.size / SR, len(images))
         if dbg: info["ctx"] = (msgs, audios)
         mm = {"audio": audios}
         if images: mm["image"] = images
@@ -1108,6 +1161,27 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
             return True
         with buf.lock: buf.say_q.append(text.strip())
         logger.info("sophon say: queued %r", text[:120])
+        return True
+
+    def _bridge_said(self, key, text):
+        """The client has played a line to the user itself (a recorded clip, not generated here). Like a say, it answers what the
+        user said before it: that speech gets no reply, speculative draft or resume of its own, and the line is kept in history.
+        Speech the user has already started again (less than SAID_QUIET_MS of silence at its end) is the start of their next
+        turn and is left alone."""
+        buf = self._keys.get(key)
+        if buf is None or not text.strip():
+            return False
+        with buf.lock:
+            if buf.speech_ms > 0 and buf.silence_ms < SAID_QUIET_MS:
+                logger.info("sophon said: the user is talking again, turn kept"); return True
+            if buf.spec_id is not None and buf.owner_drop is not None: buf.owner_drop(buf.spec_id)
+            if buf.speech_ms > 0:
+                logger.info("sophon said: answers the user turn before it (%.1fs of speech)", buf.speech_ms / 1000)
+                buf._reset_turn()
+            buf.spec_id = None; buf.retry = None; buf.prev_user = None; buf.t_reply = time.monotonic()
+            buf.history.append({"user": None, "a_audio": None, "a_text": text.strip()})
+            while len(buf.history) > HIST_TURNS: buf.history.pop(0)
+        logger.info("sophon said: %r", text[:120])
         return True
 
     def _bridge_result(self, key, call_id, output, speak):

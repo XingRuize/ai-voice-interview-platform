@@ -1,0 +1,12 @@
+{
+ "hello.wav": {
+  "script": "你好。",
+  "spoken_text": "你好。",
+  "seconds": 0.5
+ },
+ "hello_ready.wav": {
+  "script": "你好，我准备好了，可以开始了。",
+  "spoken_text": "你好，我准备好了，可以开始了。",
+  "seconds": 3.07
+ }
+}

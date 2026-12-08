@@ -49,6 +49,12 @@ class ASR:
 asr = ASR()
 
 
+def resample(x, sr_from, sr_to):
+    if sr_from == sr_to or x.size == 0: return x
+    n = int(len(x) * sr_to / sr_from)
+    return np.interp(np.arange(n) * sr_from / sr_to, np.arange(len(x)), x).astype(np.float32)
+
+
 def trim_silence(a: np.ndarray, sr: int, thr=0.006, pad=0.2):
     """Return (trimmed audio, start offset s) or (empty, 0) when nothing voiced."""
     win = int(sr * 0.05)

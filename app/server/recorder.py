@@ -7,6 +7,35 @@ import json, os, time
 import numpy as np, soundfile as sf
 from .config import SR_IN, SR_OUT
 
+FADE_S = 0.2                    # an interrupted reply fades out over this long ...
+FADE_MIN_S, FADE_MAX_S = 0.1, 0.4   # ... and falls silent at a pause between words this far after the interruption
+FADE_WIN_S = 0.02
+
+
+def fade_end(x, sr, i0):
+    """Where an interrupted reply should fall silent (sample index into x, the reply audio around the interruption at i0):
+    at the first near-silent 20 ms window from FADE_MIN_S to FADE_MAX_S after i0 (a pause between words: under a tenth of
+    the speech level around it), else at the quietest window there, so it never stops in the middle of a syllable. If the
+    audio ends before that, it plays out. The browser stops playback by the same rule (interview.js fadeEnd)."""
+    w = int(FADE_WIN_S * sr); a = i0 + int(FADE_MIN_S * sr); b = min(len(x), i0 + int(FADE_MAX_S * sr))
+    if b - a < w: return min(len(x), max(i0, b))
+    lo = max(0, i0 - int(0.5 * sr)); n = (b - lo) // w
+    lvl = np.sqrt((x[lo:lo + n * w].reshape(n, w) ** 2).mean(1))
+    speech = float(np.sort(lvl)[min(n - 1, int(0.9 * (n - 1) + 0.5))])      # 90th percentile, nearest rank (as in the browser)
+    best, best_e = a + w // 2, None
+    for s in range(a, b - w + 1, w):
+        e = float(np.sqrt(np.mean(x[s:s + w] ** 2)))
+        if e < 0.1 * speech: return s + w // 2
+        if best_e is None or e < best_e: best, best_e = s + w // 2, e
+    return best
+
+
+def fade_gain(n, ramp):
+    """Gain over the last `ramp` of n samples: 1 down to 0 (linear, as the browser ramps)."""
+    g = np.ones(n, np.float32)
+    if ramp > 0: g[n - ramp:] = np.linspace(1.0, 0.0, ramp, endpoint=False, dtype=np.float32)
+    return g
+
 
 class Recorder:
     def __init__(self, directory):
@@ -34,11 +63,18 @@ class Recorder:
             self.fi.write(b"\0\0" * (start - self.i_samples)); self.i_samples = start
         b = (np.clip(f32, -1, 1) * 32767).astype("<i2").tobytes(); self.fi.write(b); self.i_samples += len(b) // 2
 
-    def cut_interviewer(self, at_s: float):
-        """barge-in: drop model audio that was never played (after at_s)."""
-        n = int(at_s * SR_OUT)
-        if n < self.i_samples:
-            self.fi.flush(); self.fi.truncate(n * 2); self.fi.seek(0, 2); self.i_samples = n
+    def fade_cut(self, at_s: float):
+        """barge-in: the reply fades out after at_s and falls silent at the next pause between words (fade_end); model audio
+        after that was never played and is dropped. Returns the time it falls silent."""
+        i0 = int(at_s * SR_OUT)
+        if i0 >= self.i_samples: return at_s
+        self.fi.flush(); lo = max(0, i0 - int(0.5 * SR_OUT))
+        x = np.fromfile(self.fi.name, "<i2", count=self.i_samples - lo, offset=lo * 2).astype(np.float32) / 32768
+        end = lo + fade_end(x, SR_OUT, i0 - lo); r0 = max(i0, end - int(FADE_S * SR_OUT))
+        tail = x[r0 - lo:end - lo] * fade_gain(end - r0, end - r0)
+        self.fi.truncate(r0 * 2); self.fi.seek(0, 2)
+        self.fi.write((np.clip(tail, -1, 1) * 32767).astype("<i2").tobytes()); self.fi.flush(); self.i_samples = end
+        return end / SR_OUT
 
     def event(self, kind, **kw):
         kw.update(t=round(self.now(), 3), kind=kind); self.fe.write(json.dumps(kw, ensure_ascii=False) + "\n"); self.fe.flush()

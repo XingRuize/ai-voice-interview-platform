@@ -1,20 +1,19 @@
 // Admin console: overview, participants, interview detail (audio + transcript), risk incidents, settings.
 'use strict';
 const qa = (s, el) => Array.from((el || document).querySelectorAll(s));
-const N_ITEMS = 14;
 const STATUS = { not_started: ['未开始', ''], in_progress: ['进行中', 'accent'], completed: ['已完成', 'ok'], stopped_safety: ['安全终止', 'warn'] };
 const LEVEL = { high: ['高风险', 'warn'], moderate: ['需关注', 'amber'], none: ['无', ''] };
 const CAT = { suicide: '自杀相关', self_harm: '自伤', harm_others: '伤害他人', abuse: '遭受暴力或虐待', acute_crisis: '急性危机', distress: '明显痛苦', none: '—' };
-const END = { completed: '访谈完成', participant_exit: '参与者结束', disconnected: '连接断开', safety_stop: '安全终止', server_error: '服务器错误' };
+const END = { completed: '访谈完成', participant_exit: '参与者结束', disconnected: '连接断开', safety_stop: '安全终止', server_error: '服务器错误', silence_pause: '长时间无回应，已暂停' };
 const ACTION = { interview_stopped: '已终止访谈', flagged_continue: '标记后继续' };
 const view = $('#view');
 
 const chip = (map, k) => { const v = map[k] || [k || '—', '']; return '<span class="chip ' + v[1] + '">' + esc(v[0]) + '</span>'; };
-function prog(k, st) {
-  const d = st === 'completed' ? N_ITEMS : Math.max(0, (k || 1) - 1);
+function prog(k, st, n) {                       // n: number of outline items (from the server)
+  const d = st === 'completed' ? n : Math.min(n, Math.max(0, (k || 1) - 1));
   let s = '<span class="prog">';
-  for (let i = 0; i < N_ITEMS; i++) s += '<i class="' + (i < d ? 'd' : '') + '"></i>';
-  return s + '</span><span class="num small">' + d + '/' + N_ITEMS + '</span>';
+  for (let i = 0; i < n; i++) s += '<i class="' + (i < d ? 'd' : '') + '"></i>';
+  return s + '</span><span class="num small">' + d + '/' + n + '</span>';
 }
 function head(eyebrow, title, sub, tools) {
   return '<div class="head reveal"><div><div class="eyebrow">' + eyebrow + '</div><h1>' + title + '</h1>' +
@@ -50,7 +49,8 @@ routes.overview = async function () {
     '<div class="grid2 reveal"><div class="card"><h3 style="margin-bottom:16px">系统状态</h3>' +
       line(o.engine, '语音模型 Sophon：' + (o.engine ? '运行中' : '未连接')) +
       line(o.asr, '语音识别 ASR：' + (o.asr ? '已加载' : '加载中或不可用')) +
-      line(o.active < 2, '同时访谈：' + o.active + ' / 2') + '</div>' +
+      line(o.active < o.capacity, '同时访谈：' + o.active + ' / ' + o.capacity) +
+      line(!o.waiting, '排队等候：' + (o.waiting ? o.waiting + ' 人' : '无')) + '</div>' +
     '<div class="card"><h3 style="margin-bottom:16px">常用操作</h3><p><a href="#participants">新建参与者账号</a></p>' +
       '<p><a href="#incidents">查看风险事件</a></p><p style="margin:0"><a href="#settings">提醒邮件与支持热线</a></p></div></div>';
   $('#rf').onclick = route;
@@ -62,7 +62,7 @@ routes.participants = async function () {
   const rows = ps.map(p => '<tr class="row" data-iv="' + p.interview_id + '">' +
     '<td class="nogo"><label class="check"><input type="checkbox" class="sel" value="' + p.interview_id + '"></label></td>' +
     '<td class="code">' + esc(p.code || '—') + '</td><td>' + esc(p.username) + (p.active ? '' : ' <span class="chip">已停用</span>') + '</td>' +
-    '<td>' + chip(STATUS, p.status || 'not_started') + '</td><td style="white-space:nowrap">' + prog(p.current_item, p.status) + '</td>' +
+    '<td>' + chip(STATUS, p.status || 'not_started') + '</td><td style="white-space:nowrap">' + prog(p.current_item, p.status, p.n_items) + '</td>' +
     '<td class="num">' + p.n_sessions + '</td><td class="num">' + fmtDur(p.total_s) + '</td>' +
     '<td>' + (p.n_incidents ? '<span class="chip ' + (p.n_unreviewed ? 'warn' : '') + '">' + p.n_incidents + (p.n_unreviewed ? ' · 待复核' : '') + '</span>' : '<span class="muted">—</span>') + '</td>' +
     '<td class="small muted" style="white-space:nowrap">' + fmtTime(p.last_login) + '</td></tr>').join('');

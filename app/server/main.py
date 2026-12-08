@@ -4,9 +4,9 @@ from pathlib import Path
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from . import auth, db, mailer, script
+from . import auth, db, lines, mailer, script, waitlist
 from .asr import asr
-from .config import EXPORT_DIR, LOG_DIR, SESSION_COOKIE, SESSION_TTL_S, WEB_DIR
+from .config import EXPORT_DIR, LOG_DIR, MAX_CONCURRENT_INTERVIEWS, SESSION_COOKIE, SESSION_TTL_S, WEB_DIR
 from .interview import ACTIVE, InterviewSession, get_or_create_interview
 from .recorder import finalize
 
@@ -29,6 +29,8 @@ async def startup():
         db.run("UPDATE sessions SET ended_at=?, end_reason=?, duration_s=? WHERE id=?", (time.time(), "server_error", dur, s["id"]))
     if db.get_setting("hotlines") is None: db.set_setting("hotlines", script.DEFAULT_HOTLINES)
     asyncio.get_event_loop().run_in_executor(None, asr.load)
+    asyncio.get_event_loop().create_task(waitlist.loop())
+    lines.ensure_soon(script.ALL_LINES)        # clips of the fixed lines, made once per voice (lines.py)
 
 
 def page(name): return FileResponse(WEB_DIR / name, headers={"Cache-Control": "no-store"})
@@ -86,11 +88,16 @@ def change_password(body: dict = Body(...), u=Depends(auth.current_user)):
 
 # ---------------- participant ----------------
 @app.get("/api/interview/state")
-def interview_state(u=Depends(auth.require_participant)):
+async def interview_state(u=Depends(auth.require_participant)):     # async: the waiting line lives on the event loop
     iv = get_or_create_interview(u["id"])
     return {"status": iv["status"], "item": iv["current_item"], "total": script.N_ITEMS,
             "can_start": iv["status"] in ("not_started", "in_progress"), "resume": iv["status"] == "in_progress" and iv["current_item"] > 1,
-            "busy": len(ACTIVE) >= 2 and u["id"] not in ACTIVE, "engine_ready": asr._model is not None}
+            "busy": u["id"] not in ACTIVE and not waitlist.can_start(u["id"]), "queue": waitlist.status(u["id"]),
+            "waiting": waitlist.n_waiting(), "engine_ready": asr._model is not None}
+
+
+@app.post("/api/queue/leave")
+async def queue_leave(u=Depends(auth.require_participant)): return {"left": waitlist.leave(u["id"])}
 
 
 @app.get("/api/support")
@@ -105,12 +112,36 @@ async def ws_interview(ws: WebSocket):
     await ws.accept()
     if iv["status"] not in ("not_started", "in_progress"):
         await ws.send_text(json.dumps({"t": "end", "reason": "closed"})); await ws.close(); return
+    sess = InterviewSession(ws, u)
     try:
-        await InterviewSession(ws, u).run()
+        await sess.run()
     except Exception:
         log.exception("interview session crashed")
         try: await ws.close()
         except Exception: pass
+    finally:
+        if ACTIVE.get(u["id"]) is sess:      # crashed before saving: save what we have and free the slot for the line
+            try: await sess._finish("server_error", client_reason="error")
+            except Exception: log.exception("finish after crash")
+            if ACTIVE.get(u["id"]) is sess:
+                ACTIVE.pop(u["id"], None); waitlist.released(u["id"], "server_error", script.N_ITEMS)
+
+
+@app.websocket("/ws/queue")
+async def ws_queue(ws: WebSocket, join: int = 0):
+    """Waiting page: place in line, estimated wait, and the call when it is this participant's turn (waitlist.py)."""
+    u = auth.read_token(ws.cookies.get(SESSION_COOKIE))
+    if not u or u["role"] != "participant": await ws.close(code=4401); return
+    iv = get_or_create_interview(u["id"])
+    await ws.accept()
+    try:
+        if iv["status"] not in ("not_started", "in_progress"): await ws.send_text(json.dumps({"t": "closed"}))
+        elif u["id"] in ACTIVE: await ws.send_text(json.dumps({"t": "duplicate"}))
+        else: await waitlist.serve(ws, u["id"], bool(join), waitlist.items_left(iv))
+    except Exception:
+        log.exception("waiting page")
+    try: await ws.close()
+    except Exception: pass
 
 
 # ---------------- admin ----------------
@@ -136,13 +167,13 @@ async def overview(a=Depends(auth.require_admin)):
             async with s.get(SOPHON_HTTP + "/health") as r: engine = r.status == 200
     except Exception: pass
     ps = _participants()
-    return {"me": a["username"], "engine": engine, "asr": asr._model is not None, "active": len(ACTIVE),
+    return {"me": a["username"], "engine": engine, "asr": asr._model is not None, "active": len(ACTIVE), "capacity": MAX_CONCURRENT_INTERVIEWS, "waiting": waitlist.n_waiting(),
             "counts": {k: sum(1 for p in ps if (p["status"] or "not_started") == k) for k in STATUS_ZH},
             "participants": len(ps), "unreviewed": db.q1("SELECT COUNT(*) AS n FROM incidents WHERE reviewed_at IS NULL")["n"]}
 
 
 @app.get("/api/admin/participants")
-def list_participants(a=Depends(auth.require_admin)): return _participants()
+def list_participants(a=Depends(auth.require_admin)): return [dict(p, n_items=script.N_ITEMS) for p in _participants()]
 
 
 @app.post("/api/admin/participants")

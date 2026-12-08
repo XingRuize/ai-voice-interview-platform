@@ -1,0 +1,17 @@
+{
+ "short_dui.wav": {
+  "script": "对。",
+  "spoken_text": "对。",
+  "seconds": 0.43
+ },
+ "short_meiwenti.wav": {
+  "script": "没问题。",
+  "spoken_text": "没问题。",
+  "seconds": 0.75
+ },
+ "short_shide.wav": {
+  "script": "是的。",
+  "spoken_text": "是的。",
+  "seconds": 0.71
+ }
+}

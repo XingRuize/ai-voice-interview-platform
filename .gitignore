@@ -15,3 +15,7 @@ venv/
 .mps/
 __pycache__/
 *.pyc
+
+# run artifacts
+.cache/
+third_party/Sage-Interaction/demo/runs/
