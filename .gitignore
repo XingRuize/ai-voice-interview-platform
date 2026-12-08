@@ -1,5 +1,6 @@
 # Kept on the server only, never in the repository
 data/
+backups/
 models/
 cache/
 envs/

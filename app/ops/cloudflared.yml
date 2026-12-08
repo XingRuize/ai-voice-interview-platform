@@ -1,0 +1,24 @@
+# Cloudflare Tunnel: the public addresses -> the web app on this server (127.0.0.1:18100).
+#   https://interview.ai4psy.cc      the zone's own address (Cloudflare picks the edge)
+#   https://interview.genaidbt.top   custom hostname (Cloudflare for SaaS, fallback origin origin.ai4psy.cc);
+#                                    its DNS at Aliyun answers each mainland carrier with Cloudflare IPs that
+#                                    carrier reaches through a nearby edge (see README, "Public address")
+# Started and stopped by app/ops/platform.sh (part "tunnel"). The tunnel credentials are in data/cloudflared/ (secret,
+# never in the repository). The admin pages are not reachable through the tunnel: use the SSH tunnel to 127.0.0.1:18100.
+tunnel: 16454c25-cee3-4d2e-a459-d2fd60e0a115
+credentials-file: /SMIIPdata3/lh449/full_duoplex/data/cloudflared/interview.json
+no-autoupdate: true
+metrics: 127.0.0.1:18200    # health check for platform.sh (/ready)
+protocol: http2           # TCP: UDP across the border is often throttled, and this server cannot raise the QUIC receive buffer
+ingress:
+  - hostname: interview.ai4psy.cc
+    path: ^/(admin|api/admin)(/|$)
+    service: http_status:404
+  - hostname: interview.ai4psy.cc
+    service: http://127.0.0.1:18100
+  - hostname: interview.genaidbt.top
+    path: ^/(admin|api/admin)(/|$)
+    service: http_status:404
+  - hostname: interview.genaidbt.top
+    service: http://127.0.0.1:18100
+  - service: http_status:404     # anything else, including origin.ai4psy.cc visited directly

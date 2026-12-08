@@ -93,6 +93,15 @@ BC_THR = float(os.environ.get("SOPHON_BC_THR", "0.5"))               # ... when 
 BC_WINDOW = float(os.environ.get("SOPHON_BC_WINDOW", "4.0"))         # ... and the cut happened within this many seconds
 LEAD_TRIM = float(os.environ.get("SOPHON_LEAD_TRIM", "1.0"))           # drop up to this much leading silence from each spoken reply (s); 0 disables
 MIN_RELEASE_AFTER = float(os.environ.get("SOPHON_MIN_RELEASE_AFTER", "1.0"))  # ... applied only after this much user speech (long turns breathe mid-sentence; short ones answer at once)
+# [full_duoplex project] long turns. The turn question hears only the end of the turn: over a whole 3-minute answer it took
+# 1.0-1.5 s instead of 0.2 s and held up the replies being written meanwhile; the end tells whether the user has finished.
+CHECK_MAX_S = float(os.environ.get("SOPHON_CHECK_MAX_S", "30"))
+# With a long minimum pause (the client raises min_release_s to several seconds in a long or halting answer), a speculative
+# reply started at SPEC_AT was often of no use: one written at every short pause (over the whole turn audio, slow) was still
+# being written when the user went on and held up the next, or it had finished before the pause was long enough, and a
+# finished draft cannot be released. Either way the reply was written again from the start, 1.5 s later. So it starts this
+# long before the minimum pause ends (_spec_at).
+SPEC_LEAD = float(os.environ.get("SOPHON_SPEC_LEAD", "2.0"))
 HIST_TURNS = int(os.environ.get("SOPHON_HIST_TURNS", "8"))
 SAID_QUIET_MS = 300          # bridge /said: the user counts as talking again with less silence than this at the end of their turn
 HIST_SEC = float(os.environ.get("SOPHON_HIST_SEC", "120"))
@@ -498,13 +507,14 @@ class SophonBuffer(PcmAppendBuffer):
                 return self._res(operation_id, p)
             mr = self.minrel_s if self.minrel_s is not None else MIN_RELEASE
             if self.pending_reply and not self.pc_hit and mr > 0 and self.speech_ms >= (self.minrel_after_s if self.minrel_after_s is not None else MIN_RELEASE_AFTER) * 1000 and self.silence_ms < mr * 1000:
-                return None                                  # judged finished but the pause is still too short: wait; void it if the user keeps talking
+                return self._spec_draft(operation_id, allow_emit)   # judged finished but the pause is still too short: wait (the reply may be written meanwhile); void it if the user keeps talking
             if self.pending_reply and self.spec_id is not None and self.spec_gen == self.gen:
                 if self.owner_release(self.spec_id):        # release the speculative reply: no new append needed
                     self.pending_reply = False; why = " (fallback)" if self.fallback else ""; self.fallback = False
                     logger.info("sophon timing: speculative reply released %.3fs after silence start%s", time.monotonic() - self.t_sil, why)
                     self.spec_id = None; self._accept_reply(bytes(self.utt))
                     return None
+                logger.info("sophon timing: speculative reply could not be released (written in full already, or lost): writing it again")
                 self.owner_drop(self.spec_id); self.spec_id = None
             if not allow_emit or self.reservations or self.inflight_t:
                 return None
@@ -515,15 +525,29 @@ class SophonBuffer(PcmAppendBuffer):
                 logger.info("sophon timing: reply emitted %.3fs after silence start%s", time.monotonic() - self.t_sil, why)
                 p = self._payload("reply"); self._accept_reply(bytes(self.utt))
                 return self._res(operation_id, p)
-            if SPEC_AT > 0 and self.spec_id is None and self.silence_ms >= SPEC_AT * 1000 and self.speech_ms >= SPEC_MIN_SPEECH * 1000:
-                import uuid
-                self.spec_id = uuid.uuid4().hex; self.spec_gen = self.gen
-                p = self._payload("reply"); p["spec_id"] = self.spec_id
-                return self._res(operation_id, p)
-            return None
+            return self._spec_draft(operation_id, allow_emit)
+
+    def _spec_draft(self, operation_id, allow_emit):
+        """Start the speculative reply once the silence has lasted _spec_at (also while a reply judged due waits for the minimum
+        pause: with SPEC_LEAD the draft starts after the turn question has decided)."""
+        if (SPEC_AT > 0 and self.spec_id is None and self.silence_ms >= self._spec_at() * 1000 and self.speech_ms >= SPEC_MIN_SPEECH * 1000
+                and allow_emit and not self.reservations and not self.inflight_t):
+            import uuid
+            self.spec_id = uuid.uuid4().hex; self.spec_gen = self.gen
+            p = self._payload("reply"); p["spec_id"] = self.spec_id
+            return self._res(operation_id, p)
+        return None
+
+    def _spec_at(self):
+        """Silence (s) after which the speculative reply is started: SPEC_AT, or SPEC_LEAD before a long minimum pause ends."""
+        mr = self.minrel_s if self.minrel_s is not None else MIN_RELEASE
+        after = self.minrel_after_s if self.minrel_after_s is not None else MIN_RELEASE_AFTER
+        if mr <= 0 or self.speech_ms < after * 1000: return SPEC_AT
+        return max(SPEC_AT, mr - SPEC_LEAD)
 
     def _start_check(self, thr, idx):
-        audio = bytes(self.utt); said = self.last_said; lang = self.lang; gen = self.gen; t_emit = time.monotonic()
+        n = int(CHECK_MAX_S * SR) * 4 if CHECK_MAX_S > 0 else 0       # the end of the turn (f32 samples)
+        audio = bytes(self.utt[-n:] if n else self.utt); said = self.last_said; lang = self.lang; gen = self.gen; t_emit = time.monotonic()
         def run():
             pb = 0.0
             try:

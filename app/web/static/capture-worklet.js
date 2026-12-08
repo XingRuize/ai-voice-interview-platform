@@ -22,7 +22,9 @@ class Capture16k extends AudioWorkletProcessor {
         this.frame[this.n++] = y < 0 ? y * 32768 : y * 32767;
         this.ss += y * y;
         if (this.n === 1600) {
-          this.port.postMessage({ pcm: this.frame.buffer, rms: Math.sqrt(this.ss / 1600) }, [this.frame.buffer]);
+          // t: audio clock at the end of the frame (interview.js turns it into the capture time sent with the frame)
+          this.port.postMessage({ pcm: this.frame.buffer, rms: Math.sqrt(this.ss / 1600), t: currentTime + (i + 1) / sampleRate },
+                                [this.frame.buffer]);
           this.frame = new Int16Array(1600); this.n = 0; this.ss = 0;
         }
         this.t += this.step;

@@ -1,7 +1,8 @@
 """End-to-end test: a simulated participant talks to the live platform over /ws/interview.
 It answers with the synthesized clip for whichever outline item the interviewer is on (eval/audio/participant_KK.wav),
 or with a filler clip when the interviewer follows up on an item already answered. Real-time pacing, continuous frames.
-usage: python app/tests/e2e_ws.py --user test_p1 [--max-turns 40] [--exit-after-turns N] [--risk high|moderate --risk-at-turn T]"""
+usage: python app/tests/e2e_ws.py --user test_p1 [--max-turns 40] [--exit-after-turns N] [--risk high|moderate --risk-at-turn T]
+       [--base https://interview.genaidbt.top]   (through a public address, Cloudflare Tunnel; default: the app on this machine)"""
 import argparse, asyncio, json, struct, sys, time
 from collections import deque
 import aiohttp, numpy as np, soundfile as sf
@@ -96,4 +97,6 @@ p = argparse.ArgumentParser()
 p.add_argument("--user", required=True); p.add_argument("--max-turns", type=int, default=40)
 p.add_argument("--exit-after-turns", type=int, default=0)
 p.add_argument("--risk", choices=["high", "moderate"]); p.add_argument("--risk-at-turn", type=int, default=0)
-asyncio.run(run(p.parse_args()))
+p.add_argument("--base", default=BASE)
+args = p.parse_args(); BASE = args.base.rstrip("/")
+asyncio.run(run(args))

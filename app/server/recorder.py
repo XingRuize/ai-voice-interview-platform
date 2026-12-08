@@ -1,5 +1,5 @@
 """Per-session recording on one timeline (t = 0 at session start).
-participant.pcm: microphone as received (int16, 16 kHz, continuous).
+participant.pcm: microphone (int16, 16 kHz, continuous), on the capture clock of the browser (participant()).
 interviewer.pcm: model speech placed at its playback time (int16, 24 kHz; silence between replies; cut on barge-in).
 Raw PCM is written as it arrives (nothing is lost on a crash); finalize() writes WAV files incl. a stereo mix
 (L = participant, R = interviewer, 24 kHz)."""
@@ -45,16 +45,29 @@ class Recorder:
         self.fi = open(os.path.join(directory, "interviewer.pcm"), "ab")
         self.fe = open(os.path.join(directory, "events.jsonl"), "a", encoding="utf-8")
         self.p_samples = 0; self.i_samples = 0
+        self.cap0 = None                # browser capture clock at t = 0 (participant())
         json.dump({"started_wall": self.wall0, "sr_participant": SR_IN, "sr_interviewer": SR_OUT}, open(os.path.join(directory, "meta.json"), "w"))
 
     def now(self): return time.monotonic() - self.t0
 
-    def participant(self, pcm16: bytes):
-        # keep the participant track aligned with wall time: pad if frames arrived late
-        due = int(self.now() * SR_IN) - len(pcm16) // 2
+    def participant(self, pcm16: bytes, cap=None):
+        """Append microphone audio; returns where it starts on the timeline (s). cap: when the browser captured the end of
+        this frame (its page clock, s). The track follows that clock: frames held up on the way (a network stall, then a
+        burst) go on right after each other, and only a gap in the capture itself (browser audio suspended) is filled with
+        silence. Its zero is taken from the first frame (arrival time). Without capture times (pages from before
+        2026-12-08) the arrival time is the clock: there, every stall of the connection was filled with silence and the
+        delayed frames were added after it, which shifted all later speech by the length of the stall (2.5-4.7 s seen
+        through the public address)."""
+        n = len(pcm16) // 2
+        if cap is None: due = int(self.now() * SR_IN) - n
+        else:
+            if self.cap0 is None: self.cap0 = cap - self.now()
+            due = int(round((cap - self.cap0) * SR_IN)) - n
         if due > self.p_samples + SR_IN // 2:
             gap = due - self.p_samples; self.fp.write(b"\0\0" * gap); self.p_samples += gap
-        self.fp.write(pcm16); self.p_samples += len(pcm16) // 2
+        at = self.p_samples / SR_IN
+        self.fp.write(pcm16); self.p_samples += n
+        return at
 
     def interviewer(self, f32: np.ndarray, start_s: float):
         """write model audio that will play from start_s (>= what is already written)."""

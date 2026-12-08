@@ -1,7 +1,10 @@
 """One live interview session: browser to this server to Sophon (/v1/realtime).
 
 Browser protocol (websocket /ws/interview):
-  browser to server: binary = int16 LE mono 16 kHz microphone frames (about 100 ms each, continuous, silence included)
+  browser to server: text   = {"t":"mic","v":2} first: from then on each frame starts with its capture time
+                     binary = 8-byte LE float64 capture time of the end of the frame (s, page clock), then int16 LE mono
+                              16 kHz microphone audio (frames of about 100 ms, continuous, silence included). Without the
+                              mic message (pages loaded before 2026-12-08) only the int16 audio (Recorder.participant).
                      text   = {"t":"end"} participant leaves (progress is saved)
   server to browser: binary = 4-byte LE uint32 output epoch + int16 LE mono 24 kHz interviewer speech
                      text   = {"t":"ready","item":k,"total":N,"resumed":bool}     N = script.N_ITEMS (13)
@@ -12,7 +15,7 @@ Browser protocol (websocket /ws/interview):
                               {"t":"busy"}  the interview slot is taken: wait in line (waitlist.py, /ws/queue)
                               {"t":"duplicate"}  this participant already has an interview running
 """
-import asyncio, json, logging, random, re, struct, sys, time
+import asyncio, json, logging, math, random, re, struct, sys, time
 from collections import deque
 import numpy as np
 from fastapi import WebSocket
@@ -97,6 +100,16 @@ def asked_part(text):
 
 
 TURN_TAKING = {"min_release_s": 1.0, "min_release_after_s": 1.5, "turn_fallback_s": FALLBACK_OFF}
+# The pause that ends an answer grows as the answer goes on (_release_wait): the turn model of the engine judges every complete
+# sentence finished, so in a long story it replied at the pauses between sentences (a 3-minute answer was cut into 14 times),
+# and after a hesitation as soon as the next sentence ended.
+REPLY_HEARD_S = 2.0                     # a reply talked over within its first 2 s was not a turn: the participant went on
+RELEASE_LONG = (5.0, 0.1, 2.5)          # past 5 s of speech in one answer, 0.1 s more per second of speech, up to 2.5 s ...
+PAUSE_MARGIN_S = 0.8                    # ... and at least the longest pause in it they went on after, plus this
+RELEASE_MAX_S = 6.0
+TALK_IN_PAUSE_S = 0.6                   # interviewer audio in a pause shorter than this does not end it: the browser hears and
+                                        # captures a few tenths of a second off the server timeline (a first word said just as a
+                                        # reply ends falls before its end here)
 FAREWELL_RE = re.compile("再见|保重|祝你|拜拜")      # an explicit goodbye
 CONFIRM_RE = re.compile("(对吗|是吗|对吧|是这样吗|是这样吧|对不对|没错吧|是不是这样)[？?]")   # asks to confirm a restatement
 SENT_RE = re.compile("[^。！？!?]*[。！？!?]?")
@@ -111,6 +124,10 @@ HELD_END_S = 2.0                        # a short answer said over the interview
 SCRIPT_MATCH_CHARS = 12                 # a response whose first this many characters are a pending say's is that say
 MAX_FOLLOWUPS = 2                       # follow-up questions on one outline item before the interviewer must move on
 FILLERS = set("嗯啊哦呃额唔噢哎诶欸呀哈")      # not counted as content when deciding whether the participant really answered
+def _word(ch):
+    """A character of a word: Chinese, or a Latin letter or digit, and not a filler sound. The recognizer sometimes writes a
+    filler sound in another script (嗯 as うん): that is not a word either."""
+    return ch not in FILLERS and ("一" <= ch <= "鿿" or "㐀" <= ch <= "䶿" or (ch.isascii() and ch.isalnum()))
 REPLY_MAX_TOKENS = 320                  # the engine caps each spoken reply at 120 tokens unless told otherwise (cut replies mid-sentence)
 CLIENT_REASON = {"completed": "completed", "safety_stop": "safety", "participant_exit": "exit", "silence_pause": "exit"}
 LINE_TEXTS = {"ack": script.ACK_LINES, "continue": script.CONTINUE_LINES, "wait": (script.WAIT_LINE,), "pause": (script.PAUSE_LINE,),
@@ -144,6 +161,7 @@ class InterviewSession:
         self.expect_scripted = []               # texts of pending say() calls, matched to the next new responses
         self.ignore_rids = set()
         self.pbuf = []; self.pbuf_t0 = 0.0      # participant audio since the interviewer last started talking
+        self.mic_clock = False                  # the browser sends capture times with its frames (Recorder.participant)
         self.stopping = False; self.finished = False; self.end_reason = None
         self.turns_since_notes = 0
         self.bg = set()
@@ -172,9 +190,14 @@ class InterviewSession:
         self.mid_reply = False                  # the continuer was said: the engine replies to the open answer at MID_ANSWER_REPLY_S
         self.turn_speech = 0.0                  # participant speech (s) since the interviewer last replied
         self.turn_texts = []                    # what they said since then that the engine heard (requests for time left out)
+        self.ans_pause = 0.0                    # the longest pause in this answer that they went on after (s, _voice)
+        self.sp_end = 0.0                       # where their voice last ended (recording time, capture clock; _voice)
+        self.au_end = 0.0                       # where their last audible sound ended (voice or not)
+        self.u_last_at = None; self.u_pause = None   # the current utterance: where it has got to, the pause before it (_voice)
         self.waiting = False; self.wait_said = False    # they asked for time (no 10 s check-in); 好，不着急 said on this question
         self.ack_cut = None; self.cut_said = ""  # the last interruption, while it may still get 嗯，你说; what was heard of the cut reply
-        self.p_speech_t = 0.0; self.last_ai_end = 0.0   # silence clock: last participant speech, end of the engine reply audio
+        self.p_speech_t = 0.0; self.last_ai_end = 0.0   # silence clock: last participant voice, end of the engine reply audio
+        self.u_pending = 0                               # utterances that have ended and are being transcribed
         self.sil_ref = None; self.sil_step = 0  # where the silence clock started, and how many of SILENCE_STEPS are done
         self.last_line = {}                     # line kind -> the variant said last (variants alternate)
 
@@ -262,23 +285,25 @@ class InterviewSession:
             if m["type"] == "websocket.disconnect":
                 self.end_reason = self.end_reason or "disconnected"; return
             if m.get("bytes") is not None:
-                b = m["bytes"]
+                b = m["bytes"]; cap = None
+                if self.mic_clock and len(b) >= 8:
+                    cap = struct.unpack_from("<d", b)[0]; b = b[8:]
+                    if not math.isfinite(cap): cap = None
                 if len(b) % 2: b = b[:-1]
-                self.rec.participant(b)
+                at = self.rec.participant(b, cap)                 # where it lies in participant.wav: turn times use it
                 f32 = np.frombuffer(b, "<i2").astype(np.float32) / 32768
-                if not self.pbuf: self.pbuf_t0 = self.rec.now() - len(f32) / SR_IN
+                if not self.pbuf: self.pbuf_t0 = at
                 self.pbuf.append(f32)
                 if self.stopping or self.closing:
                     await self.ad.send_audio(np.zeros_like(f32)); continue
                 out, interrupt = self.gate.feed(f32, self._interviewer_has_floor())
                 if interrupt: await self._interrupt()
-                if self.replay:                       # a short answer held back while the interviewer spoke, passed on now
-                    rp, self.replay = self.replay, None
-                    for a in rp: await self.ad.send_audio(a)
+                if self.replay: await self._send_replay()    # a short answer held back while the interviewer spoke
                 for a in out: await self.ad.send_audio(a)
-                self._track_utterance(f32)
+                self._track_utterance(f32, at)
             elif m.get("text"):
                 d = json.loads(m["text"])
+                if d.get("t") == "mic": self.mic_clock = d.get("v") == 2
                 if d.get("t") == "end" and not self.stopping:
                     self.rec.event("participant_exit"); self.end_reason = "participant_exit"; return
 
@@ -345,9 +370,11 @@ class InterviewSession:
         if self.hold:       # the floor was handed back (嗯，你说 / 你慢慢想) and the participant has not spoken since: a reply the
             self.ignore_rids.add(rid); self.pending_text.pop(rid, None)   # engine had released just before it was held stays unsaid
             self.rec.event("reply_dropped", reason="floor handed back"); return None
+        r = {"t0": self._play_start(), "audio": [], "text": self.pending_text.pop(rid, ""), "done": False, "scripted": None,
+             "answer": (self.turn_speech, self.turn_texts, self.mid_reply, self.waiting, self.wait_said, self.ans_pause,
+                        self.fb_text)}           # put back if it turns out not to have been a turn (_went_on_over)
         self.turn_speech = 0.0; self.turn_texts = []; self.mid_reply = False; self.waiting = self.wait_said = False
-        r = {"t0": self._play_start(), "audio": [], "text": self.pending_text.pop(rid, ""), "done": False,
-             "scripted": None}
+        self.ans_pause = 0.0
         self.resp[rid] = r; self.order.append(rid)
         self._label_scripted(r)
         self._close_participant_segment()
@@ -387,7 +414,18 @@ class InterviewSession:
         elif not _asks(self.fb_text) and self.turn_speech < BRIEF_SPEECH_S: fb = FALLBACK_STATEMENT
         else: fb = FALLBACK_OFF
         if self.hold: return fb, HOLD_S, 0.0
-        return fb, TURN_TAKING["min_release_s"], TURN_TAKING["min_release_after_s"]
+        if self.turn_speech < TURN_TAKING["min_release_after_s"]:
+            return fb, TURN_TAKING["min_release_s"], TURN_TAKING["min_release_after_s"]
+        return fb, self._release_wait(), 0.0      # speech counted here: the engine starts counting again after a reply cut at its start
+
+    def _release_wait(self):
+        """How long a pause ends the answer under way (min_release_s: the engine replies only after it, even when its turn model
+        judges them finished). Longer the longer they have talked in it (RELEASE_LONG), and at least the longest pause in it
+        that they went on after, plus PAUSE_MARGIN_S: someone who has just paused 3 s inside their answer is not done after a
+        1 s pause. In steps of 0.25 s (each change is sent to the engine)."""
+        base = TURN_TAKING["min_release_s"]; s0, per, top = RELEASE_LONG
+        w = max(base, min(top, base + per * (self.turn_speech - s0)), self.ans_pause + PAUSE_MARGIN_S)
+        return min(RELEASE_MAX_S, round(w * 4) / 4)
 
     def _sync_turn(self, force=False):
         """Send the turn-taking values to the engine if they changed (it applies them at once; force: push the guidance anyway)."""
@@ -395,42 +433,47 @@ class InterviewSession:
         if force or tuple(eb.get(k) for k in TURN_KEYS) != v:
             eb.update(zip(TURN_KEYS, v)); self._bg(self._push_guidance())
 
-    def _set_avoid(self, text):
+    def _set_avoid(self, text, drop=False):
         """The next reply may not repeat any AVOID_LEN-character stretch of this one (sampling-level ban in the engine): the voice
-        model otherwise sometimes answers a short 对 by saying its previous reply again, word for word."""
-        self.avoid_src = (getattr(self, "avoid_src", []) + ["".join((text or "").split())])[-2:]
+        model otherwise sometimes answers a short 对 by saying its previous reply again, word for word. drop: that reply was
+        not a turn after all (_went_on_over): its words are free again, the two replies before it are banned."""
+        t = "".join((text or "").split()); src = getattr(self, "avoid_src", [])
+        self.avoid_src = [x for x in src if x != t] if drop else (src + [t])[-3:]
         wins = []
-        for k, t in enumerate(reversed(self.avoid_src)):     # the last reply first, with denser windows; then the one before
+        for k, t in enumerate(reversed(self.avoid_src[-2:])):   # the last reply first, with denser windows; then the one before
             step = (1 if len(t) <= 60 + AVOID_LEN else 2) + k
             wins += [t[i:i + AVOID_LEN] for i in range(0, max(0, len(t) - AVOID_LEN + 1), step)]
         self.ad.cfg["extra_body"]["avoid"] = list(dict.fromkeys(wins))[:AVOID_MAX]
 
-    def _track_utterance(self, f32):
+    def _track_utterance(self, f32, at=None):
         """The speech of the participant as the app follows it, frame by frame: the silence clock, the state of their turn that
         the turn-taking of the engine depends on (brief or not, floor handed back), and the end of each utterance, transcribed
         then (_utterance_end). The turn model of the engine takes a lone 对 / 没问题 for a back-channel, and the gate keeps some
         short words from the engine altogether (said over the interviewer, or too short for Silero to be sure of): short
-        utterances get a reply from there."""
+        utterances get a reply from there. at: where the frame lies in the recording (pauses are measured on it, _voice)."""
         now = self.rec.now(); self.recent_audio.append((now, f32))
         if self.u_start is not None: self.u_frames += 1
         floor = self._interviewer_has_floor()
+        if self.gate.audible and self.u_start is None and at is not None:      # an utterance starts: the pause before it counts
+            self.u_pause = (self.sp_end, at, self.au_end <= self.sp_end + 0.3)  # once it turns out to be voice (_voice)
         if self.gate.speech:
-            self.p_speech_t = now                                    # any speech restarts the silence clock
+            if at is not None: self._voice(at + len(f32) / SR_IN, self.u_pause); self.u_pause = None
+            self.p_speech_t = now                                    # their voice restarts the silence clock (also _utterance_end)
             if self.ack_cut is not None and now - self.ack_cut > ACK_WITHIN_S: self.ack_cut = None   # they went on: just listen
             if not floor:
                 if self.hold: self.hold = False; self._sync_turn()   # they speak again after the floor was handed back
-                was = self.turn_speech; self.turn_speech += len(f32) / SR_IN
-                if was < BRIEF_SPEECH_S <= self.turn_speech: self._sync_turn()
+                self.turn_speech += len(f32) / SR_IN; self._sync_turn()      # sent only when the values change
         if self.gate.audible:
             if self.u_start is None: self.u_start, self.u_frames = now, 1
             self.u_last = now
+            if at is not None: self.au_end = self.u_last_at = at + len(f32) / SR_IN
             if self.nudge and self.gate.speech: self._unnudge()     # the participant goes on talking: normal turn-taking again
         elif self.u_start is not None and now - self.u_last >= SHORT_END_S:
-            start, end = self.u_start, self.u_last; self.u_start = None
+            start, end, end_at, pause = self.u_start, self.u_last, self.u_last_at, self.u_pause; self.u_start = self.u_pause = None
             if not self.stopping and not self.closing and not self.finished:
                 seg = [a for t, a in self.recent_audio if start - 0.3 <= t <= end + 0.15]
                 snap = self.gate.history(self.u_frames + 3) if end - start <= SHORT_MAX_S else None   # to score a short one again
-                if seg: self._bg(self._utterance_end(seg, start, end, snap))
+                if seg: self._bg(self._utterance_end(seg, start, end, snap, end_at, pause))
 
     def _engine_heard(self, start):
         """The engine itself started hearing the participant since start (its VAD needs 250 ms of speech at full level): it has
@@ -440,42 +483,85 @@ class InterviewSession:
     def _replied_since(self, t):
         return any(r["t0"] > t for r in self.resp.values() if "line" not in r)      # fixed lines are not replies
 
-    async def _utterance_end(self, frames, start, end, snap):
+    def _voice(self, end, pause=None):
+        """Their voice until end (recording time, on the capture clock of the browser: a network stall makes no pause): speech,
+        or an utterance the recognizer wrote down (a soft 嗯…… or 我…… the speech detector missed, _utterance_end). pause, at
+        the first sign of voice in an utterance: (end of their voice before it, its start, no other sound between). After a
+        pause of their own inside the answer, the longest such pause sets how long a pause ends it (_release_wait). Not
+        counted when a sound that was not voice came between (noise, or not transcribed yet): where it began is not known."""
+        if pause:
+            a, b, clean = pause; gap = b - a
+            if clean and 0.05 < gap < SILENCE_STEPS[0] and gap > self.ans_pause and self._own_pause(a, b):
+                self.ans_pause = gap; self._sync_turn()
+        if end > self.sp_end: self.sp_end = end
+
+    def _own_pause(self, a, b):
+        """Was the silence from a to b a pause of their own inside the answer? Not if the interviewer said a fixed line in it (a
+        check-in asked them to go on, 嗯，你说 handed the floor back), or a reply they heard (played out, or REPLY_HEARD_S or
+        more of it: they are answering it now). A reply they talk over at its start does not end the answer, nor does
+        interviewer audio of under TALK_IN_PAUSE_S in it (a reply ending just after their first word)."""
+        for rid in reversed(self.order[-4:]):
+            r = self.resp.get(rid)
+            if r is None: continue
+            stop = min(r.get("cut_at", math.inf), r.get("end", math.inf), b)      # it played until here (or is playing at b)
+            if stop < a: break
+            if stop - max(a, r["t0"]) < TALK_IN_PAUSE_S: continue
+            played_out = "cut_at" not in r and r.get("end", math.inf) <= b
+            if "line" in r or played_out or stop - r["t0"] >= REPLY_HEARD_S: return False
+        return True
+
+    def _last_said(self):
+        """What the participant last heard the interviewer say (the turn question is asked with it)."""
+        return next((m["text"] for m in reversed(self.dialog) if m["role"] == "assistant"), "")
+
+    async def _utterance_end(self, frames, start, end, snap, end_at=None, pause=None):
         """A participant utterance has ended (SHORT_END_S of quiet): transcribe it. A brief interruption that stopped again gets
         嗯，你说 if the turn model of the engine judges they had not finished; a request for time (让我想想) gets
         好，不着急，你慢慢想; a short answer gets a reply at once (_short_answer)."""
         audio = np.concatenate(frames)
         brief = self.ack_cut is not None and start <= self.ack_cut and end <= self.ack_cut + ACK_WITHIN_S
-        st = asyncio.create_task(turnq.state(audio, self.cut_said)) if brief else None
-        text = await asr.transcribe(audio)
+        st = (asyncio.create_task(turnq.state(audio, self.cut_said if brief else self._last_said()))
+              if brief or snap is not None else None)    # asked while it is transcribed
+        self.u_pending += 1
+        try: text = await asr.transcribe(audio)
+        finally: self.u_pending -= 1
+        if text:                                                          # their voice, also if too soft for the speech detector:
+            self.p_speech_t = max(self.p_speech_t, end)                   # it restarts the silence clock
+            if end_at is not None: self._voice(end_at, pause)             # and the pause before it counts
         if not text or self.stopping or self.finished or self.closing or self._replied_since(end):
             if st: st.cancel()
             return
         req = wait_request(text)
-        if not req and any(ch.isalnum() and ch not in FILLERS for ch in text) and self._engine_heard(start):
+        if not req and any(_word(ch) for ch in text) and self._engine_heard(start):
             self.turn_texts.append(text); self.waiting = False          # an answer is under way
-        if st is not None:
-            p = await st; self.ack_cut = None
+        p = await st if st is not None else None
+        if brief:
+            self.ack_cut = None
             self.rec.event("brief_interruption", text=text, state={k: round(v, 2) for k, v in p.items()} if p else None)
             if p and p["finished"] < 0.5 and p["backchannel"] < 0.5 and p["unfinished"] + p["wait"] > 0.5:
                 await self._yield_floor("ack", end); return
         if req: await self._yield_floor("wait", end); return
-        if snap is not None: await self._short_answer(text, frames, start, end, snap)
+        if snap is not None: await self._short_answer(text, frames, start, end, snap, p)
 
-    async def _short_answer(self, text, frames, start, end, snap=None):
-        """A short utterance has ended. If it has words (not just 嗯), it is an answer: have the engine reply now. If the engine
+    async def _short_answer(self, text, frames, start, end, snap=None, state=None):
+        """A short utterance has ended. If it has words (not just 嗯) and the turn model of the engine, asked about it (state,
+        turnq), does not judge it unfinished or a search for words, it is an answer: have the engine reply now. (The start of a
+        sentence before a pause, 我…… or 那个时候……, has words too: replied to at once, the participant was cut off.) If the engine
         did not hear it (the gate held it back while the interviewer spoke, or turned it down because Silero was not sure of
         a word that short), pass it on first, if both judges agree it was a word: the transcript has words and Silero, scored
         again over the whole sound wherever it fell on the 32 ms grid, rates it P_SHORT or more. Each alone fails on very
         short sounds: Silero on words like 对, the recognizer on knocks it takes for 好."""
-        if not any(ch.isalnum() and ch not in FILLERS for ch in text): return
+        if not any(_word(ch) for ch in text): return
         if self.stopping or self.finished or self.closing or self._replied_since(end): return
+        st = {k: round(v, 2) for k, v in state.items()} if state else None
+        if state and state["unfinished"] + state["wait"] >= 0.5:
+            self.rec.event("short_answer", text=text, state=st, unfinished=True); return
         if self._engine_heard(start):
-            self.rec.event("short_answer", text=text, engine_heard=True)
-            if self.u_start is None: await self._nudge(text)     # unless the participant is already talking again
+            self.rec.event("short_answer", text=text, engine_heard=True, state=st)
+            if self.u_start is None: self._nudge()     # unless the participant is already talking again
             return
         score = await asyncio.to_thread(rescore, snap)
-        self.rec.event("short_answer", text=text, engine_heard=False, speech=round(score, 2))
+        self.rec.event("short_answer", text=text, engine_heard=False, speech=round(score, 2), state=st)
         if score < P_SHORT: return
         r = self.resp.get(self.order[-1]) if self.order else None
         if r is None: return
@@ -488,12 +574,24 @@ class InterviewSession:
         now = self.rec.now()
         await asyncio.sleep(max(0.0, 0.6 - (now - self.play_cursor), 2.5 - (now - r["t0"])))
         if self.finished or self.stopping or self.u_start is not None or self._replied_since(end): return
-        self.replay = list(frames) + [np.zeros(1600, np.float32)] * 3
-        await self._nudge(text)
+        self.replay = list(frames) + [np.zeros(1600, np.float32)] * 3     # passed on with the next frame (_send_replay)
 
-    async def _nudge(self, text):
-        self.nudge = mark = time.monotonic(); self._sync_turn()
-        await asyncio.sleep(4.0)                    # no reply came after all (or the participant went on): back to normal
+    async def _send_replay(self):
+        """Pass on a short answer the engine did not hear (_short_answer), then ask for the reply. Not the other way round:
+        the nudge went out at once and the audio with the next frame, so an engine that had part of the word after all (its
+        turn logic starts on 100 ms of voice, the speech event the app goes by needs 250 ms) replied to that, then took the
+        audio for the participant going on, dropped its reply and wrote another: 3 s later."""
+        rp, self.replay = self.replay, None
+        for a in rp: await self.ad.send_audio(a)
+        self._nudge()
+
+    def _nudge(self):
+        """Have the engine reply now (NUDGE_FALLBACK_S); back to normal after 4 s if no reply came, or once the participant
+        goes on talking (_track_utterance)."""
+        self.nudge = mark = time.monotonic(); self._sync_turn(); self._bg(self._nudge_expire(mark))
+
+    async def _nudge_expire(self, mark):
+        await asyncio.sleep(4.0)
         if self.nudge == mark: self._unnudge()
 
     def _unnudge(self):
@@ -575,11 +673,12 @@ class InterviewSession:
 
     def _answering(self):
         """The participant has said something (more than fillers or a request for time) since the interviewer last replied."""
-        return any(ch.isalnum() and ch not in FILLERS for t in self.turn_texts for ch in t)
+        return any(_word(ch) for t in self.turn_texts for ch in t)
 
     async def _silence_loop(self):
-        """Long silences. The clock counts the silence of the participant: it starts when an engine reply has played out, any
-        speech of theirs restarts it, the fixed lines do not. Where the reply ends is known as soon as its audio is queued
+        """Long silences. The clock counts the silence of the participant: it starts when an engine reply has played out, their
+        voice restarts it (speech, or a sound the recognizer wrote down: a soft 嗯 is too soft for the speech detector; it waits
+        while an utterance is being transcribed), the fixed lines do not. Where the reply ends is known as soon as its audio is queued
         (last_ai_end, moved back to where it fell silent if it is cut off): before, it was set only after playback, and a
         moment when nothing was queued (the reply just ended, or its next chunk came late) measured the silence from their
         previous answer, so the check-in came right after a reply.
@@ -592,7 +691,7 @@ class InterviewSession:
             await asyncio.sleep(0.2)
             if self.stopping or self.closing or self.end_sent or self.expect_scripted or not self.last_ai_end: continue
             now = self.rec.now()
-            if self.u_start is not None or self.play_cursor > now: continue          # someone is talking
+            if self.u_start is not None or self.u_pending or self.play_cursor > now: continue   # someone is talking (or what they said is being written down)
             ref = max(self.p_speech_t, self.last_ai_end)
             if ref != self.sil_ref: self.sil_ref, self.sil_step = ref, 0
             if self.sil_step >= len(SILENCE_STEPS) or now - ref < SILENCE_STEPS[self.sil_step]: continue
@@ -655,7 +754,7 @@ class InterviewSession:
         self.rec.event("participant_turn", text=text, item=item)
         if self.stopping or self.finished: return None, None
         if t1 > self.asked_end: self.answered = True          # said after the question was asked (not over it)
-        self.p_chars += sum(1 for ch in text if ch.isalnum() and ch not in FILLERS)
+        self.p_chars += sum(1 for ch in text if _word(ch))
         self._add_turn("user", text, t0 + off)
         await self._safety(text, t0 + off)
         return text, item
@@ -666,6 +765,8 @@ class InterviewSession:
             if pre and self.closing and r.get("end", 0) - self.rec.now() < 1.0:   # risk-check what was said over the
                 pre = False; self._close_participant_segment()                    # goodbye while its last second plays
             await asyncio.sleep(0.1)
+        if "cut_at" in r and r["scripted"] is None and "line" not in r and r["cut_at"] - r["t0"] < REPLY_HEARD_S:
+            self._went_on_over(rid, r)
         await self._send({"t": "speaking", "on": False})
         if "gb" in r and await r["gb"] and "cut_at" not in r and not self.stopping:   # the goodbye has played out
             r["closing_reply"] = True; await self._end_early()
@@ -686,15 +787,30 @@ class InterviewSession:
             await self._end_early()
             if not self.stopping: await self._finish("completed")
 
+    def _went_on_over(self, rid, r):
+        """The participant talked over the start of this reply (less than REPLY_HEARD_S of it played) and went on with their
+        answer: it was not a turn. The answer goes on as one (its speech, pauses and words count with what they say next), the
+        model is not shown the reply (shown such stubs, 你刚才提到。, it began to copy them: 你刚才说：“你刚才说你。”), the
+        outline does not count it (_heard_part) and its words are not banned from the next reply. The transcript keeps it."""
+        r["went_on"] = True
+        ts, tt, mr, w, ws, ap, fb = r.pop("answer", (0.0, [], False, False, False, 0.0, self.fb_text))
+        self.turn_speech += ts; self.turn_texts = tt + self.turn_texts; self.mid_reply |= mr
+        self.waiting |= w; self.wait_said |= ws; self.ans_pause = max(self.ans_pause, ap)
+        if self.fb_text == r["text"]: self.fb_text = fb
+        self._set_avoid(r["text"], drop=True); self._set_turn_text(rid, "", r["t0"])
+        self.rec.event("reply_not_a_turn", heard=round(r["cut_at"] - r["t0"], 2), text=r["text"])
+        self._sync_turn(force=True)
+
     async def _heard_part(self, rid, r, text):
         """Only part of a reply was heard (the participant cut it off, or the voice stopped before the end of its text): the
         model is shown, and the outline counts, only what was heard. A reply cut before it had been generated in full (the
         participant spoke within its first second or so) was neither shown nor tracked yet."""
         if r.get("line") in BACKCHANNEL_LINES: return
+        if r.get("went_on"): text = ""                       # not a turn (_went_on_over)
         self._set_turn_text(rid, text, r["t0"])
         if r["scripted"] is not None or self.stopping: return
         if r.get("tracked"): await self._retrack(r, text)
-        else: r["tracked"] = True; await self._track_reply(r, text)
+        elif text: r["tracked"] = True; await self._track_reply(r, text)
 
     async def _track_reply(self, r, text=None):
         """Which outline item a reply asks is decided from its text as soon as it has been generated, well before it has
@@ -718,10 +834,12 @@ class InterviewSession:
             asked0 = self.asked
             (self.asked, self.answered, self.asked_end, self.no_q, self.same_q, pts, said, self.repeated, rec) = r.pop("pre_track")
             self.points_left = pts; self.p_chars += said; self.recent_i = rec
-            self.repeated = any(_similar(heard, p) for p in self.recent_i[-2:])
-            self.recent_i = self.recent_i[-2:] + [heard or ""]
             r.pop("item", None)
-            await self._track(r, heard)
+            if heard:
+                self.repeated = any(_similar(heard, p) for p in self.recent_i[-2:])
+                self.recent_i = self.recent_i[-2:] + [heard]
+                await self._track(r, heard)
+            else: r["item"] = self.asked; await self._push_guidance()      # none of it was heard: as if never said
             if self.asked != asked0:                       # the item it asked was not heard after all
                 db.run("UPDATE interviews SET current_item=?, updated_at=? WHERE id=?", (self.asked, time.time(), self.ivid))
                 await self._send({"t": "progress", "item": self.asked, "total": script.N_ITEMS})
@@ -829,7 +947,7 @@ class InterviewSession:
                 if drop: continue                                  # nor the 对 that answered it is shown
             elif drop:
                 drop = False
-                if sum(1 for ch in text if ch.isalnum() and ch not in FILLERS) <= 6: continue
+                if sum(1 for ch in text if _word(ch)) <= 6: continue
             if out and out[-1]["role"] == m["role"]: out[-1] = {"role": m["role"], "text": out[-1]["text"] + text}
             else: out.append({"role": m["role"], "text": text})
         users = [i for i, m in enumerate(out) if m["role"] == "user"]
@@ -892,11 +1010,11 @@ class InterviewSession:
         self.rec.event("risk", level=level, category=cat, reason=reason, incident=iid)
         if level == "high":
             self.safety_hit = True; self.end_reason = "safety_stop"
-            asyncio.create_task(mailer.send_alert(iid))
+            mailer.alert(iid)
             await self._safety_stop()
         else:
             self.concern = reason or "过去的或被动的消极念头"
-            if db.get_setting("alert_on_moderate", False): asyncio.create_task(mailer.send_alert(iid))
+            if db.get_setting("alert_on_moderate", False): mailer.alert(iid)
 
     async def _safety_stop(self):
         self.stopping = True

@@ -1,7 +1,8 @@
 """Offline checks of the floor and silence handling: where an interrupted reply falls silent (and the recording of it),
 requests for time, the turn question the app asks (the same as the engine plugin), the turn-taking values sent to the
-engine, 嗯，你说 after a brief interruption, the floor held after it, and the silence clock (check-ins, the continuer and the
-reply after it, the 60 s pause). Stand-ins for the engine, the recognizer and the clock.
+engine, 嗯，你说 after a brief interruption, the floor held after it, the silence clock (check-ins, the continuer and the
+reply after it, the 60 s pause), and the pause that ends a long or halting answer (a reply talked over at its start is not a
+turn). Stand-ins for the engine, the recognizer and the clock.
 usage: CUDA_VISIBLE_DEVICES= PYTHONPATH=app python app/tests/unit_floor.py"""
 import asyncio, re, shutil, sys, tempfile, time, types
 from collections import deque
@@ -67,14 +68,21 @@ check("pausing for silence shows the participant the saved-progress page", I.CLI
 # ---------- 5. turn-taking values for the engine ----------
 q = "你最早是什么时候开始有这种感觉的？"; st = "谢谢你愿意分享这些。"
 def tv(**k):
-    o = dict(nudge=None, mid_reply=False, fb_text=q, turn_speech=0.0, hold=False); o.update(k)
-    return I.InterviewSession._turn_values(types.SimpleNamespace(**o))
+    o = dict(nudge=None, mid_reply=False, fb_text=q, turn_speech=0.0, hold=False, ans_pause=0.0); o.update(k)
+    ns = types.SimpleNamespace(**o); ns._release_wait = lambda: I.InterviewSession._release_wait(ns)
+    return I.InterviewSession._turn_values(ns)
 check("after a question: no reply on its own while the participant seems unfinished", tv() == (I.FALLBACK_OFF, 1.0, 1.5), tv())
 check("after a statement, a brief 对: goes on after 2 s", tv(fb_text=st, turn_speech=0.6)[0] == I.FALLBACK_STATEMENT)
 check("after a statement, a longer answer: no reply on its own either", tv(fb_text=st, turn_speech=2.0)[0] == I.FALLBACK_OFF)
 check("short answer: reply now", tv(nudge=1.0)[0] == I.NUDGE_FALLBACK_S)
 check("continuer said: reply at 20 s of silence", tv(mid_reply=True)[0] == I.MID_ANSWER_REPLY_S)
 check("floor handed back: every reply held until they speak", tv(hold=True)[1:] == (I.HOLD_S, 0.0))
+check("an answer under way: the pause before a reply is counted here (the engine counts again after a cut reply)",
+      tv(turn_speech=2.0)[1:] == (1.0, 0.0), tv(turn_speech=2.0))
+check("a long answer: a longer pause ends it (15 s: 2 s, 60 s: 2.5 s)", tv(turn_speech=15.0)[1] == 2.0 and tv(turn_speech=60.0)[1] == 2.5,
+      (tv(turn_speech=15.0), tv(turn_speech=60.0)))
+check("went on after a 3 s pause: a pause ends the answer after 3.75 s", tv(turn_speech=4.0, ans_pause=3.0)[1] == 3.75, tv(turn_speech=4.0, ans_pause=3.0))
+check("  ... never more than 6 s", tv(turn_speech=4.0, ans_pause=8.0)[1] == I.RELEASE_MAX_S)
 
 # ---------- stand-ins ----------
 T0 = time.monotonic()
@@ -86,6 +94,7 @@ class Rec:
     def fade_cut(self, t): return t + 0.25
 class Gate:
     speech = audible = False
+    def history(self, n): return None
 class Ad:
     def __init__(self): self.cfg = {"extra_body": dict(I.TURN_TAKING)}; self.sent = []; self.said_texts = []
     async def set_instructions(self, text): self.sent.append(dict(self.cfg["extra_body"])); return True, None
@@ -108,6 +117,7 @@ def session():
     s.dialog, s.asked_end, s.track_lock, s.track_seq = [], 0.0, asyncio.Lock(), 0
     s.hold = s.mid_reply = s.waiting = s.wait_said = False; s.turn_speech = 0.0; s.turn_texts = []; s.ignore_rids = set()
     s.ack_cut = None; s.cut_said = ""; s.p_speech_t = s.last_ai_end = 0.0; s.sil_ref = None; s.sil_step = 0; s.last_line = {}
+    s.ans_pause = s.sp_end = s.au_end = 0.0; s.u_last_at = s.u_pause = None; s.u_pending = 0
     s.said = []
     async def play_line(kind): s.said.append(kind); return None
     s._play_line = play_line
@@ -193,6 +203,9 @@ async def silence_checks():
         if 24.9 <= t < 25.1: s.p_speech_t = 125.0
     got, _, _ = await ladder(None, speaks)
     check("any speech restarts the clock (the check-ins do not)", got[:3] == [(10, "silence10"), (35, "silence10"), (55, "silence30")], got)
+    def writing(s, t): s.u_pending = 1 if 9.0 <= t < 11.0 else 0
+    got, _, _ = await ladder(None, writing)
+    check("  ... not while an utterance that has ended is being transcribed", got[:1] == [(11, "silence10")], got)
     got, _, _ = await ladder(lambda s: setattr(s, "last_ai_end", 0.0), until=80)
     check("nothing before the opening has played", got == [], got)
     got, _, _ = await ladder(lambda s: setattr(s, "expect_scripted", ["x"]), until=80)
@@ -265,8 +278,70 @@ async def line_checks():
     finally:
         lines.get = real_get
 
+def frames(s, t0, sec, speech, audible, level=0.0):
+    """sec of 100 ms frames from t0 (recording time)."""
+    s.gate.speech, s.gate.audible = speech, audible
+    for i in range(int(round(sec * 10))):
+        s.rec.t = [t0 + 0.1 * (i + 1)]; s._track_utterance(np.full(1600, level, np.float32), t0 + 0.1 * i)
+def talk(s, t0, sec, level=0.0): frames(s, t0, sec, True, True, level)       # speech
+def soft(s, t0, sec, level=0.0): frames(s, t0, sec, False, True, level)           # audible, not speech to the detector (soft 嗯, noise)
+def quiet(s, t0, sec): frames(s, t0, sec, False, False)
+
+async def patience_checks():
+    eb = lambda s: s.ad.cfg["extra_body"]
+    s = session(); talk(s, 100.0, 2.0)
+    check("2 s into an answer: the engine waits min_release_s whatever it counted itself", (eb(s)["min_release_s"], eb(s)["min_release_after_s"]) == (1.0, 0.0), eb(s))
+    quiet(s, 102.0, 3.0); talk(s, 105.0, 1.0)
+    check("went on after a 3 s pause: a pause ends the answer only after 3.75 s", abs(s.ans_pause - 3.0) < 1e-6 and eb(s)["min_release_s"] == 3.75, (s.ans_pause, eb(s)))
+    s = session(); talk(s, 100.0, 2.0); quiet(s, 102.0, 1.6); soft(s, 103.6, 0.2); talk(s, 103.8, 1.0)
+    check("a word is audible before the detector calls it speech: the pause runs to where it began", abs(s.ans_pause - 1.6) < 1e-6, s.ans_pause)
+    s = session(); talk(s, 100.0, 2.0); quiet(s, 102.0, 5.0)
+    s.resp["l1"] = {"t0": 104.0, "end": 105.5, "line": "continue", "text": "嗯，你接着说。"}; s.order.append("l1")
+    talk(s, 107.0, 1.0)
+    check("went on after a check-in: not a pause of their own", s.ans_pause == 0.0 and eb(s)["min_release_s"] == 1.0, s.ans_pause)
+    s = session(); talk(s, 100.0, 2.0); quiet(s, 102.0, 5.0)
+    s.resp["r1"] = {"t0": 103.0, "end": 106.0, "text": "你提到小时候的那种感觉，能再多说一点吗？"}; s.order.append("r1")
+    talk(s, 107.0, 1.0)
+    check("answers a reply heard in full: not a pause of their own", s.ans_pause == 0.0, s.ans_pause)
+    s = session(); talk(s, 100.0, 2.0); quiet(s, 102.0, 3.0)
+    s.resp["r1"] = {"t0": 103.0, "end": 104.2, "text": "好的。"}; s.order.append("r1")
+    talk(s, 105.0, 1.0)
+    check("answers a short reply played out: not a pause of their own", s.ans_pause == 0.0, s.ans_pause)
+    s = session(); s.resp["r0"] = {"t0": 95.0, "end": 101.2, "text": "你最早是什么时候开始有这种感觉的？"}; s.order.append("r0")
+    talk(s, 100.0, 0.8); quiet(s, 100.8, 6.0); talk(s, 106.8, 1.0)
+    check("first word just before the reply ends on the server timeline, 6 s, then on: that pause counts", abs(s.ans_pause - 6.0) < 0.01, s.ans_pause)
+    HEARD[0.53] = "嗯"; HEARD[0.54] = ""
+    s = session(); talk(s, 100.0, 2.0); quiet(s, 102.0, 1.0); soft(s, 103.0, 0.3, 0.53); quiet(s, 103.3, 2.5); await asyncio.sleep(0.05)
+    talk(s, 105.8, 1.0)
+    check("a soft 嗯 (written down, missed by the speech detector), 2.5 s, then on: that pause counts", abs(s.ans_pause - 2.5) < 0.01, s.ans_pause)
+    s = session(); talk(s, 100.0, 2.0); quiet(s, 102.0, 1.0); soft(s, 103.0, 0.3, 0.54); quiet(s, 103.3, 2.5); await asyncio.sleep(0.05)
+    talk(s, 105.8, 1.0)
+    check("a noise (nothing written down), then speech: where the pause began is not known, not counted", s.ans_pause == 0.0, s.ans_pause)
+    s = session(); talk(s, 100.0, 2.0); quiet(s, 102.0, 8.0); soft(s, 110.0, 0.6, 0.53); quiet(s, 110.6, 0.5); await asyncio.sleep(0.05)
+    check("a soft 嗯 the speech detector missed restarts the silence clock (no continuer 2 s later)", abs(s.p_speech_t - 110.6) < 0.01, s.p_speech_t)
+    s = session(); talk(s, 100.0, 2.0); quiet(s, 102.0, 8.0); soft(s, 110.0, 0.6, 0.54); quiet(s, 110.6, 0.5); await asyncio.sleep(0.05)
+    check("  ... a noise does not", abs(s.p_speech_t - 102.0) < 0.01, s.p_speech_t)
+    s = session(); talk(s, 100.0, 8.0); quiet(s, 108.0, 0.6)                 # a reply talked over at its start
+    older = "那我们先从你最早的感受聊起好吗？"; cut_text = "你刚才提到小时候的那种感觉，能再多说一点吗？"
+    s._set_avoid(older)
+    r = s._new_response("r1"); r["text"] = cut_text; s._set_avoid(cut_text); s.fb_text = cut_text
+    s._add_turn("assistant", cut_text, r["t0"], "r1")
+    check("a reply starts: the answer is over for now", s.turn_speech == 0.0)
+    s.play_cursor = r["end"] = r["t0"] + 3.0; talk(s, r["t0"] + 0.4, 0.5)    # over the reply: not counted
+    r["cut_at"] = r["end"] = s.play_cursor = r["t0"] + 0.8
+    s._went_on_over("r1", r); talk(s, r["t0"] + 0.9, 1.0)
+    check("  ... talked over within its first 2 s: not a turn, the answer goes on (speech counted on)",
+          abs(s.turn_speech - 9.0) < 0.01 and r.get("went_on"), s.turn_speech)
+    check("  ... the pause before it was theirs", abs(s.ans_pause - (r["t0"] + 0.4 - 108.0)) < 0.01, s.ans_pause)
+    check("  ... the model is not shown it", not any(m.get("rid") == "r1" for m in s.dialog), s.dialog)
+    check("  ... its words are free again (the reply before it is still banned)",
+          not any(w in cut_text for w in eb(s)["avoid"]) and any(w in older for w in eb(s)["avoid"]), eb(s)["avoid"][:3])
+    check("  ... what the interviewer said last is the reply before it again", s.fb_text == q, s.fb_text)
+    await s._heard_part("r1", r, "你刚才提到")
+    check("  ... and its heard part is neither shown nor counted for the outline", not s.dialog and not r.get("tracked"), s.dialog)
+
 async def main():
-    await floor_checks(); await silence_checks(); await clock_checks(); await line_checks()
+    await floor_checks(); await silence_checks(); await clock_checks(); await line_checks(); await patience_checks()
     print("%d failed: %s" % (len(FAILS), FAILS) if FAILS else "all passed")
 
 asyncio.run(main())

@@ -4,6 +4,7 @@ const S = {
   ws: null, ctx: null, stream: null, src: null, node: null, out: null, an: null, eg: null,
   epoch: 0, nextT: 0, delay: 0.3, sources: new Set(), live: false, ended: null, exiting: false, exitTimer: 0,
   item: 1, total: 0, ready: false, wake: null, mic: 0, lvS: 0, micS: 0, st: '', lastSp: 0, heard: false,
+  base: null,     // page clock minus audio clock (s): capture time of a frame = its audio-clock time + base (onFrame)
 };
 const NB = 13;
 const SHAPE = Array.from({ length: NB }, (_, i) => 0.35 + 0.65 * Math.sin(Math.PI * (i + 0.5) / NB));
@@ -27,7 +28,10 @@ async function ensureAudio() {
   if (!S.ctx) {
     const AC = window.AudioContext || window.webkitAudioContext;
     S.ctx = new AC({ latencyHint: 'interactive' });
-    await S.ctx.audioWorklet.addModule('/static/capture-worklet.js');
+    // the audio clock stands still while the browser suspends audio: measure the offset afresh when it runs again
+    S.ctx.addEventListener('statechange', () => { if (S.ctx.state === 'running') S.base = null; });
+    // ?v=: Cloudflare tells browsers to keep static files 4 hours; a new version needs a new address (the page is no-store)
+    await S.ctx.audioWorklet.addModule('/static/capture-worklet.js?v=20261208');
     S.out = S.ctx.createGain();
     S.an = S.ctx.createAnalyser(); S.an.fftSize = 1024;
     S.out.connect(S.an); S.an.connect(S.ctx.destination);
@@ -52,9 +56,23 @@ async function ensureAudio() {
 
 function onFrame(d) {
   S.mic = level(d.rms);
+  // Capture time of the end of this frame on the page clock. A frame reaches this thread a little after it was captured,
+  // so the smallest offset seen is the true one. Sent with the frame, it lets the server place the audio where it was
+  // said, however late the network delivers it (Recorder.participant).
+  if (typeof d.t === 'number') {
+    S.clock = true;
+    const off = performance.now() / 1000 - d.t;
+    if (S.base === null || off < S.base) S.base = off;
+  }
   if (S.live) {
     setBars($('#liveBars'), S.mic);
-    if (S.ws && S.ws.readyState === 1) S.ws.send(d.pcm);
+    if (S.ws && S.ws.readyState === 1 && !S.ws.clock) S.ws.send(d.pcm);   // a worklet without t (older cached copy)
+    else if (S.ws && S.ws.readyState === 1) {
+      const b = new ArrayBuffer(8 + d.pcm.byteLength);
+      new DataView(b).setFloat64(0, d.t + S.base, true);
+      new Uint8Array(b, 8).set(new Uint8Array(d.pcm));
+      S.ws.send(b);
+    }
   } else if (!$('#s-pre').hidden) {
     setBars($('#bars'), S.mic);
     if (S.mic > 0.35 && !S.heard) { S.heard = true; $('#micMsg').textContent = '很好，能听到你的声音'; }
@@ -173,6 +191,10 @@ function connect() {
   show('s-connecting');
   const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/interview');
   ws.binaryType = 'arraybuffer'; S.ws = ws;
+  ws.onopen = () => {                                                  // frames carry their capture time (onFrame)
+    ws.clock = !!S.clock && S.base !== null;
+    if (ws.clock) ws.send(JSON.stringify({ t: 'mic', v: 2 }));
+  };
   ws.onmessage = ev => { if (typeof ev.data === 'string') onMsg(JSON.parse(ev.data)); else onAudio(ev.data); };
   ws.onclose = () => {
     S.live = false;
@@ -200,7 +222,7 @@ function finish(reason) {
   if (reason === 'exit') show('s-exit');
   else if (reason === 'busy') enterQueue(true);       // the slot is taken: wait in line
   else if (reason === 'dup') show('s-dup');
-  else if (reason === 'closed') init();
+  else if (reason === 'closed' || reason === 'contact') init();     // contact: none saved (main.py set_contact)
   else show('s-error');
 }
 
@@ -225,10 +247,12 @@ async function showSupport(id, sel) {
 }
 
 // ---------- before the interview ----------
+const EMAIL_RE = /^[^@ ]+@[^@ ]+[.][^@ .]+$/;          // as EMAIL_RE in main.py (which checks again)
+function contactOk() { return EMAIL_RE.test($('#ecEmail').value.trim()) && !!$('#ecName').value.trim() && $('#ecConsent').checked; }
 function updStart() {
-  const c = $('#consent').checked, m = !!S.stream;
-  $('#btnStart').disabled = !(c && m && S.ready);
-  $('#startHint').textContent = !c ? '请先勾选录音同意' : (!m ? '请先开启麦克风' : (!S.ready ? '系统准备中，请稍候…' : ''));
+  const c = $('#consent').checked, k = contactOk(), m = !!S.stream;
+  $('#btnStart').disabled = !(c && k && m && S.ready);
+  $('#startHint').textContent = !c ? '请先勾选录音同意' : (!k ? '请填写紧急联系人并勾选同意' : (!m ? '请先开启麦克风' : (!S.ready ? '系统准备中，请稍候…' : '')));
 }
 
 async function refreshState() {
@@ -261,6 +285,8 @@ async function init() {
     ? '上次的访谈进行到第 ' + st.item + ' 部分（共 ' + st.total + ' 部分），之前聊过的内容都已保存，不需要重复。'
     : '这是一次关于你性别认同经历的语音访谈，整个过程像聊天一样进行，你只需要按照自己的节奏讲述。';
   $('#btnStart').textContent = st.resume ? '继续访谈' : '开始访谈';
+  const ec = st.contact || {};                     // the emergency contact, pre-filled; agreed to again each time
+  $('#ecEmail').value = ec.email || ''; $('#ecName').value = ec.name || ''; $('#ecConsent').checked = false;
   show('s-pre');
   await refreshState();
 }
@@ -409,6 +435,8 @@ function notifyTurn() {
 
 initBars($('#bars')); initBars($('#liveBars'));
 $('#consent').addEventListener('change', updStart);
+['#ecEmail', '#ecName'].forEach(s => $(s).addEventListener('input', () => { $('#ecErr').textContent = ''; updStart(); }));
+$('#ecConsent').addEventListener('change', updStart);
 $('#btnMic').addEventListener('click', async () => {
   const b = $('#btnMic'); b.disabled = true; $('#micMsg').textContent = '';
   try {
@@ -419,7 +447,9 @@ $('#btnMic').addEventListener('click', async () => {
   updStart();
 });
 $('#btnStart').addEventListener('click', async () => {
-  $('#btnStart').disabled = true;
+  $('#btnStart').disabled = true; $('#ecErr').textContent = '';
+  try { await api('/api/contact', { body: { email: $('#ecEmail').value.trim(), name: $('#ecName').value.trim(), consent: $('#ecConsent').checked } }); }
+  catch (e) { $('#ecErr').textContent = e.message; updStart(); return; }
   try { await ensureAudio(); connect(); }
   catch (e) { toast(e.message, 'warn'); updStart(); }
 });

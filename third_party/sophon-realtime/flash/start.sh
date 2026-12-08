@@ -1,6 +1,6 @@
 #!/bin/bash
 # Start Sophon-Realtime-32B-Flash on ONE GPU (80 GB: H100 / H800 / A100 80G).
-# usage: bash start.sh        env: GPU=0  PORT=8000  MODEL_DIR=./model  MPS=1
+# usage: bash start.sh        env: GPU=0  PORT=8000  MODEL_DIR=./model  MPS=1  HOST=0.0.0.0 (127.0.0.1: this machine only)
 # several GPUs: one instance per GPU, e.g. GPU=0 PORT=8000 bash start.sh; GPU=1 PORT=8001 bash start.sh  (put a load balancer in front)
 # endpoints: ws://HOST:PORT/v1/realtime (full duplex)   http://HOST:PORT/v1/chat/completions (audio in -> text + audio out)
 HERE=$(cd "$(dirname "$0")" && pwd); cd "$HERE"; mkdir -p logs
@@ -21,7 +21,7 @@ if [ "${MPS:-1}" = 1 ] && command -v nvidia-cuda-mps-control >/dev/null; then   
 fi
 sed "s#__HERE__#$HERE#g" config/$CONFIG > logs/deploy_$PORT.yaml
 SOPHON_MODEL=$MODEL_DIR SOPHON_PORT=$PORT SOPHON_BRIDGE_PORT=${SOPHON_BRIDGE_PORT:-$((PORT+700))} VLLM_DISABLE_COMPILE_CACHE=1 CUDA_VISIBLE_DEVICES=$DEV PATH=$PY:$PATH \
-  setsid nohup $PY/vllm serve $MODEL_DIR --omni --port $PORT --trust-remote-code --init-timeout 3000 --stage-init-timeout 3000 --deploy-config logs/deploy_$PORT.yaml > logs/server_$PORT.log 2>&1 < /dev/null &
+  setsid nohup $PY/vllm serve $MODEL_DIR --omni --host ${HOST:-0.0.0.0} --port $PORT --trust-remote-code --init-timeout 3000 --stage-init-timeout 3000 --deploy-config logs/deploy_$PORT.yaml > logs/server_$PORT.log 2>&1 < /dev/null &
 echo $! > logs/server_$PORT.pid
 echo "starting (first start compiles kernels: about 10 min; later 5-8 min) ... log: logs/server_$PORT.log"
 for i in $(seq 1 240); do

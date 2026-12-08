@@ -50,8 +50,26 @@ def conn():
         _conn = sqlite3.connect(DB_PATH, check_same_thread=False, isolation_level=None, timeout=30)
         _conn.row_factory = sqlite3.Row
         _conn.execute("PRAGMA foreign_keys=ON")
-        _conn.executescript(SCHEMA)
+        _conn.executescript(SCHEMA); _migrate(_conn)
     return _conn
+
+
+ADDED = [   # columns added after the first release (CREATE TABLE IF NOT EXISTS leaves an existing table as it was)
+    ("users", "test_kind", "TEXT"),          # NULL: participant | manual: a person testing the platform | auto: automated tests
+    ("users", "ec_email", "TEXT"),           # emergency contact, entered by the participant on the start page (mailer.py)
+    ("users", "ec_name", "TEXT"),            # the name this contact knows the participant by (used in the mail to the contact)
+    ("users", "ec_consent_at", "REAL"),       # when the participant last agreed that this contact is e-mailed in an emergency
+    ("incidents", "contact_to", "TEXT"),      # where the mail to the emergency contact went (fixed at its first try)
+    ("incidents", "contact_name", "TEXT"),
+    ("incidents", "contact_emailed", "INTEGER NOT NULL DEFAULT 0"),
+    ("incidents", "contact_email_error", "TEXT"),
+]
+
+
+def _migrate(c):
+    for table, col, decl in ADDED:
+        if col not in {r[1] for r in c.execute("PRAGMA table_info(%s)" % table)}:
+            c.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, col, decl))
 
 
 @contextmanager

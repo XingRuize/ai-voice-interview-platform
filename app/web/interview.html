@@ -112,12 +112,18 @@
       <li><span class="n">01</span><div><h3>录音与保密</h3>
         <p>为了研究分析，访谈中你和访谈员的声音都会被完整录音。录音和文字记录只供研究团队使用，并严格保密。</p>
         <label class="check"><input type="checkbox" id="consent"><span>我了解并同意本次访谈录音</span></label></div></li>
-      <li><span class="n">02</span><div><h3>安静的环境，最好戴上耳机</h3>
+      <li><span class="n">02</span><div><h3>紧急联系人</h3>
+        <p>请留下一位你信任的人的邮箱，例如家人或朋友。只有在访谈中出现紧急的安全情况、访谈因此暂停时，我们才会给 TA 发一封简短的邮件，请 TA 尽快联系你。邮件不会提到访谈的主题和内容。其他情况下我们不会联系 TA。</p>
+        <label class="field"><span>联系人的邮箱</span><input type="email" id="ecEmail" maxlength="254" autocomplete="off" placeholder="name@example.com"></label>
+        <label class="field"><span>这位联系人平时怎么称呼你（邮件里会用这个称呼）</span><input type="text" id="ecName" maxlength="30" autocomplete="off" placeholder="例如：小林"></label>
+        <label class="check"><input type="checkbox" id="ecConsent"><span>我同意在访谈中出现紧急安全情况时，研究团队通过邮件通知这位联系人</span></label>
+        <p class="err" id="ecErr"></p></div></li>
+      <li><span class="n">03</span><div><h3>安静的环境，最好戴上耳机</h3>
         <p>请找一个安静、不被打扰的地方。建议佩戴耳机，这样访谈员的声音不会被麦克风收进去，对话会更顺畅。</p></div></li>
-      <li><span class="n">03</span><div><h3>打开麦克风</h3>
+      <li><span class="n">04</span><div><h3>打开麦克风</h3>
         <p>点击下方按钮，并在浏览器提示时允许使用麦克风。随便说几句话，看到音量条跳动就可以了。</p>
         <div class="meter"><button class="btn sm" id="btnMic">开启麦克风</button><span class="bars" id="bars"></span><span class="small muted" id="micMsg"></span></div></div></li>
-      <li><span class="n">04</span><div><h3>关于这次访谈</h3>
+      <li><span class="n">05</span><div><h3>关于这次访谈</h3>
         <p>访谈员是一个 AI 语音助手，会按顺序问一些问题，大部分时间在倾听。访谈没有时间限制；不想回答的问题可以直接说“跳过”。你可以随时结束，下次登录会从中断的地方继续。</p></div></li>
     </ol>
     <div class="cta"><button class="btn primary" id="btnStart" disabled>开始访谈</button><span class="small muted" id="startHint"></span></div>
@@ -212,6 +218,6 @@
 </main>
 </div>
 <script src="/static/common.js"></script>
-<script src="/static/interview.js"></script>
+<script src="/static/interview.js?v=20261208"></script>
 </body>
 </html>

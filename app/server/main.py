@@ -1,10 +1,10 @@
 """Web server: pages, participant API, live interview websocket, admin API."""
-import asyncio, csv, io, json, logging, os, time, zipfile
+import asyncio, csv, io, json, logging, os, re, time, zipfile
 from pathlib import Path
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from . import auth, db, lines, mailer, script, waitlist
+from . import auth, backup, db, lines, mailer, script, waitlist
 from .asr import asr
 from .config import EXPORT_DIR, LOG_DIR, MAX_CONCURRENT_INTERVIEWS, SESSION_COOKIE, SESSION_TTL_S, WEB_DIR
 from .interview import ACTIVE, InterviewSession, get_or_create_interview
@@ -16,6 +16,24 @@ log = logging.getLogger("app")
 app = FastAPI(title="访谈平台", docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/static", StaticFiles(directory=WEB_DIR / "static"), name="static")
 STATUS_ZH = {"not_started": "未开始", "in_progress": "进行中", "completed": "已完成", "stopped_safety": "已因安全原因终止"}
+ADMIN_PATHS = ("/admin", "/api/admin")
+
+
+@app.middleware("http")
+async def admin_not_public(request: Request, call_next):
+    """The admin pages are not served on the public address (https://interview.ai4psy.cc, Cloudflare Tunnel; the tunnel
+    blocks them too, app/ops/cloudflared.yml). Every request that came through Cloudflare carries cf-ray; admins use the
+    SSH tunnel to 127.0.0.1:18100, which does not."""
+    p = request.url.path
+    if "cf-ray" in request.headers and any(p == a or p.startswith(a + "/") for a in ADMIN_PATHS):
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    return await call_next(request)
+
+
+def secure(request):
+    """Cookies only over HTTPS on the public address. Behind the tunnel the scheme comes from X-Forwarded-Proto (uvicorn
+    trusts the forwarding headers from 127.0.0.1, where cloudflared runs); over the SSH tunnel it is plain http."""
+    return request.url.scheme == "https"
 
 
 @app.on_event("startup")
@@ -30,6 +48,8 @@ async def startup():
     if db.get_setting("hotlines") is None: db.set_setting("hotlines", script.DEFAULT_HOTLINES)
     asyncio.get_event_loop().run_in_executor(None, asr.load)
     asyncio.get_event_loop().create_task(waitlist.loop())
+    asyncio.get_event_loop().create_task(backup.loop(lambda: bool(ACTIVE)))   # hourly and nightly backups (backup.py)
+    mailer.resend_pending()                    # alerts that had not gone out when the app stopped
     lines.ensure_soon(script.ALL_LINES)        # clips of the fixed lines, made once per voice (lines.py)
 
 
@@ -69,13 +89,14 @@ def login(request: Request, body: dict = Body(...)):
         _fails[ip] = recent + [time.time()]; raise HTTPException(401, "账号或密码不正确")
     db.run("UPDATE users SET last_login=? WHERE id=?", (time.time(), u["id"]))
     r = JSONResponse({"role": u["role"]})
-    r.set_cookie(SESSION_COOKIE, auth.make_token(u["id"], u["role"]), max_age=SESSION_TTL_S, httponly=True, samesite="strict")
+    r.set_cookie(SESSION_COOKIE, auth.make_token(u["id"], u["role"]), max_age=SESSION_TTL_S, httponly=True, samesite="strict",
+                 secure=secure(request))
     return r
 
 
 @app.post("/api/logout")
-def logout():
-    r = JSONResponse({"ok": True}); r.delete_cookie(SESSION_COOKIE); return r
+def logout(request: Request):
+    r = JSONResponse({"ok": True}); r.delete_cookie(SESSION_COOKIE, httponly=True, samesite="strict", secure=secure(request)); return r
 
 
 @app.post("/api/password")
@@ -90,10 +111,27 @@ def change_password(body: dict = Body(...), u=Depends(auth.current_user)):
 @app.get("/api/interview/state")
 async def interview_state(u=Depends(auth.require_participant)):     # async: the waiting line lives on the event loop
     iv = get_or_create_interview(u["id"])
+    ec = db.q1("SELECT ec_email, ec_name FROM users WHERE id=?", (u["id"],))
     return {"status": iv["status"], "item": iv["current_item"], "total": script.N_ITEMS,
+            "contact": {"email": ec["ec_email"], "name": ec["ec_name"]},
             "can_start": iv["status"] in ("not_started", "in_progress"), "resume": iv["status"] == "in_progress" and iv["current_item"] > 1,
             "busy": u["id"] not in ACTIVE and not waitlist.can_start(u["id"]), "queue": waitlist.status(u["id"]),
             "waiting": waitlist.n_waiting(), "engine_ready": asr._model is not None}
+
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s.]+$")
+
+
+@app.post("/api/contact")
+def set_contact(body: dict = Body(...), u=Depends(auth.require_participant)):
+    """The emergency contact, entered on the start page before every part (required, with consent): e-mailed on a
+    high-risk incident of this participant only (mailer.py)."""
+    email, name = (body.get("email") or "").strip(), (body.get("name") or "").strip()
+    if len(email) > 254 or not EMAIL_RE.match(email): raise HTTPException(400, "请填写有效的邮箱地址")
+    if not name or len(name) > 30: raise HTTPException(400, "请填写这位联系人平时怎么称呼你（30 字以内）")
+    if body.get("consent") is not True: raise HTTPException(400, "请勾选同意在紧急情况下通知这位联系人")
+    db.run("UPDATE users SET ec_email=?, ec_name=?, ec_consent_at=? WHERE id=?", (email, name, time.time(), u["id"]))
+    return {"ok": True}
 
 
 @app.post("/api/queue/leave")
@@ -112,6 +150,9 @@ async def ws_interview(ws: WebSocket):
     await ws.accept()
     if iv["status"] not in ("not_started", "in_progress"):
         await ws.send_text(json.dumps({"t": "end", "reason": "closed"})); await ws.close(); return
+    ec = db.q1("SELECT ec_email, ec_consent_at FROM users WHERE id=?", (u["id"],))
+    if not (ec["ec_email"] and ec["ec_consent_at"]):       # no interview without an emergency contact (set_contact)
+        await ws.send_text(json.dumps({"t": "end", "reason": "contact"})); await ws.close(); return
     sess = InterviewSession(ws, u)
     try:
         await sess.run()
@@ -145,7 +186,7 @@ async def ws_queue(ws: WebSocket, join: int = 0):
 
 
 # ---------------- admin ----------------
-PARTICIPANTS_SQL = """SELECT u.id, u.username, u.code, u.age, u.notes, u.active, u.created_at, u.last_login,
+PARTICIPANTS_SQL = """SELECT u.id, u.username, u.code, u.age, u.notes, u.active, u.test_kind, u.created_at, u.last_login,
        i.id AS interview_id, i.status, i.current_item, i.started_at, i.completed_at, i.updated_at,
        (SELECT COUNT(*) FROM sessions s WHERE s.interview_id=i.id) AS n_sessions,
        (SELECT COALESCE(SUM(duration_s),0) FROM sessions s WHERE s.interview_id=i.id) AS total_s,
@@ -169,7 +210,7 @@ async def overview(a=Depends(auth.require_admin)):
     ps = _participants()
     return {"me": a["username"], "engine": engine, "asr": asr._model is not None, "active": len(ACTIVE), "capacity": MAX_CONCURRENT_INTERVIEWS, "waiting": waitlist.n_waiting(),
             "counts": {k: sum(1 for p in ps if (p["status"] or "not_started") == k) for k in STATUS_ZH},
-            "participants": len(ps), "unreviewed": db.q1("SELECT COUNT(*) AS n FROM incidents WHERE reviewed_at IS NULL")["n"]}
+            "participants": len(ps), "backup": backup.summary(), "unreviewed": db.q1("SELECT COUNT(*) AS n FROM incidents WHERE reviewed_at IS NULL")["n"]}
 
 
 @app.get("/api/admin/participants")
@@ -178,6 +219,7 @@ def list_participants(a=Depends(auth.require_admin)): return [dict(p, n_items=sc
 
 @app.post("/api/admin/participants")
 def create_participants(body: dict = Body(...), a=Depends(auth.require_admin)):
+    kind = _test_kind(body.get("test_kind"))
     n = max(1, min(200, int(body.get("count") or 1))); prefix = (body.get("prefix") or "P").strip()[:10] or "P"
     out = []
     with db.tx() as c:
@@ -187,18 +229,25 @@ def create_participants(body: dict = Body(...), a=Depends(auth.require_admin)):
             username = body.get("username") if n == 1 and body.get("username") else code.lower()
             if c.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone(): raise HTTPException(400, "账号已存在：" + username)
             pw = auth.random_password()
-            uid = c.execute("INSERT INTO users(username,pw_hash,role,code,age,notes,created_at) VALUES(?,?,?,?,?,?,?)",
+            uid = c.execute("INSERT INTO users(username,pw_hash,role,code,age,notes,test_kind,created_at) VALUES(?,?,?,?,?,?,?,?)",
                             (username, auth.hash_password(pw), "participant", code, body.get("age") if n == 1 else None,
-                             body.get("notes") if n == 1 else None, time.time())).lastrowid
+                             body.get("notes") if n == 1 else None, kind, time.time())).lastrowid
             c.execute("INSERT INTO interviews(user_id, created_at) VALUES(?,?)", (uid, time.time()))
             out.append({"username": username, "password": pw, "code": code})
     db.audit(a["username"], "create_participants", ",".join(x["username"] for x in out))
     return {"created": out}
 
 
+def _test_kind(v):
+    """users.test_kind: None (participant), manual (a person testing), auto (automated tests): mailer.py."""
+    if v not in (None, "", "manual", "auto"): raise HTTPException(400, "账号类型无效")
+    return v or None
+
+
 @app.patch("/api/admin/participants/{uid}")
 def edit_participant(uid: int, body: dict = Body(...), a=Depends(auth.require_admin)):
-    for k in ("code", "age", "notes", "active"):
+    if "test_kind" in body: body["test_kind"] = _test_kind(body["test_kind"])
+    for k in ("code", "age", "notes", "active", "test_kind"):
         if k in body: db.run("UPDATE users SET %s=? WHERE id=? AND role=?" % k, (body[k], uid, "participant"))
     db.audit(a["username"], "edit_participant", json.dumps({"id": uid, **body}, ensure_ascii=False)); return {"ok": True}
 
@@ -217,14 +266,14 @@ def reopen(ivid: int, a=Depends(auth.require_admin)):
 
 
 def _interview_detail(ivid):
-    iv = db.q1("SELECT i.*, u.username, u.code, u.age, u.notes FROM interviews i JOIN users u ON u.id=i.user_id WHERE i.id=?", (ivid,))
+    iv = db.q1("SELECT i.*, u.username, u.code, u.age, u.notes, u.test_kind, u.ec_email, u.ec_name, u.ec_consent_at FROM interviews i JOIN users u ON u.id=i.user_id WHERE i.id=?", (ivid,))
     if not iv: raise HTTPException(404, "not found")
     sessions = db.q("SELECT * FROM sessions WHERE interview_id=? ORDER BY id", (ivid,))
     for s in sessions:
         s["turns"] = db.q("SELECT speaker, t_start, t_end, text, item, scripted FROM turns WHERE session_id=? ORDER BY t_start, id", (s["id"],))
         s["has_audio"] = bool(s["rec_dir"]) and os.path.exists(os.path.join(s["rec_dir"], "mix_stereo.wav"))
     iv["sessions"] = sessions
-    iv["incidents"] = db.q("SELECT * FROM incidents WHERE interview_id=? ORDER BY id", (ivid,))
+    iv["incidents"] = [dict(x, test_kind=iv["test_kind"]) for x in db.q("SELECT * FROM incidents WHERE interview_id=? ORDER BY id", (ivid,))]
     iv["outline"] = [{"id": x["id"], "topic": x["topic"]} for x in script.OUTLINE]
     return iv
 
@@ -244,7 +293,7 @@ def audio(sid: int, kind: str, a=Depends(auth.require_admin)):
 
 @app.get("/api/admin/incidents")
 def incidents(a=Depends(auth.require_admin)):
-    return db.q("SELECT x.*, u.code, u.username FROM incidents x JOIN interviews i ON i.id=x.interview_id JOIN users u ON u.id=i.user_id ORDER BY x.id DESC")
+    return db.q("SELECT x.*, u.code, u.username, u.test_kind FROM incidents x JOIN interviews i ON i.id=x.interview_id JOIN users u ON u.id=i.user_id ORDER BY x.id DESC")
 
 
 @app.post("/api/admin/incidents/{iid}/review")

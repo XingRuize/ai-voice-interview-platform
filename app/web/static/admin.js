@@ -50,18 +50,25 @@ routes.overview = async function () {
       line(o.engine, '语音模型 Sophon：' + (o.engine ? '运行中' : '未连接')) +
       line(o.asr, '语音识别 ASR：' + (o.asr ? '已加载' : '加载中或不可用')) +
       line(o.active < o.capacity, '同时访谈：' + o.active + ' / ' + o.capacity) +
-      line(!o.waiting, '排队等候：' + (o.waiting ? o.waiting + ' 人' : '无')) + '</div>' +
+      line(!o.waiting, '排队等候：' + (o.waiting ? o.waiting + ' 人' : '无')) +
+      line(o.backup.ok, '数据备份：' + (o.backup.ok ? '数据库 ' + fmtTime(o.backup.hourly_at) + ' · 完整 ' + fmtTime(o.backup.nightly_at)
+        : esc(o.backup.problems.join('；')))) + '</div>' +
     '<div class="card"><h3 style="margin-bottom:16px">常用操作</h3><p><a href="#participants">新建参与者账号</a></p>' +
       '<p><a href="#incidents">查看风险事件</a></p><p style="margin:0"><a href="#settings">提醒邮件与支持热线</a></p></div></div>';
   $('#rf').onclick = route;
 };
 
 // ---------- participants ----------
+const KIND = { manual: '测试账号', auto: '自动测试' };      // users.test_kind; alert e-mails: mailer.py
+const kindChip = k => (k ? ' <span class="chip">' + KIND[k] + '</span>' : '');
+const kindSelect = (id, v) => '<label class="field"><span>账号类型</span><select id="' + id + '">' +
+  [['', '正式参与者'], ['manual', '测试账号（提醒邮件标题带【测试】）'], ['auto', '自动测试（不发提醒邮件）']]
+    .map(([k, t]) => '<option value="' + k + '"' + ((v || '') === k ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></label>';
 routes.participants = async function () {
   const ps = await api('/api/admin/participants');
   const rows = ps.map(p => '<tr class="row" data-iv="' + p.interview_id + '">' +
     '<td class="nogo"><label class="check"><input type="checkbox" class="sel" value="' + p.interview_id + '"></label></td>' +
-    '<td class="code">' + esc(p.code || '—') + '</td><td>' + esc(p.username) + (p.active ? '' : ' <span class="chip">已停用</span>') + '</td>' +
+    '<td class="code">' + esc(p.code || '—') + '</td><td>' + esc(p.username) + kindChip(p.test_kind) + (p.active ? '' : ' <span class="chip">已停用</span>') + '</td>' +
     '<td>' + chip(STATUS, p.status || 'not_started') + '</td><td style="white-space:nowrap">' + prog(p.current_item, p.status, p.n_items) + '</td>' +
     '<td class="num">' + p.n_sessions + '</td><td class="num">' + fmtDur(p.total_s) + '</td>' +
     '<td>' + (p.n_incidents ? '<span class="chip ' + (p.n_unreviewed ? 'warn' : '') + '">' + p.n_incidents + (p.n_unreviewed ? ' · 待复核' : '') + '</span>' : '<span class="muted">—</span>') + '</td>' +
@@ -86,6 +93,7 @@ function createDialog() {
   const m = modal('<h2>新建参与者</h2><p class="muted small">系统会生成登录账号和随机初始密码。密码只显示一次，请妥善转交给参与者。</p>' +
     '<div class="grid2" style="gap:0 12px;margin-top:20px"><label class="field"><span>数量</span><input type="number" id="nCount" min="1" max="200" value="1"></label>' +
     '<label class="field"><span>编号前缀</span><input type="text" id="nPrefix" value="P" maxlength="10"></label></div>' +
+    kindSelect('nKind', '') +
     '<div id="single"><div class="grid2" style="gap:0 12px"><label class="field"><span>编号（可选）</span><input type="text" id="nCode" placeholder="自动生成"></label>' +
     '<label class="field"><span>登录账号（可选）</span><input type="text" id="nUser" placeholder="默认与编号相同"></label></div>' +
     '<div class="grid2" style="gap:0 12px"><label class="field"><span>年龄（可选）</span><input type="number" id="nAge" min="0" max="120"></label>' +
@@ -95,7 +103,7 @@ function createDialog() {
   $('#nCount', m).oninput = () => { $('#single', m).hidden = +v('#nCount') !== 1; };
   $('#nX', m).onclick = m.close;
   $('#nGo', m).onclick = async () => {
-    const b = { count: +v('#nCount') || 1, prefix: v('#nPrefix') || 'P' };
+    const b = { count: +v('#nCount') || 1, prefix: v('#nPrefix') || 'P', test_kind: v('#nKind') || null };
     if (b.count === 1) {
       if (v('#nCode')) b.code = v('#nCode');
       if (v('#nUser')) b.username = v('#nUser');
@@ -117,12 +125,15 @@ function showCreds(list, title) {
 }
 
 // ---------- one interview ----------
+const mailState = (x, sent, err) => sent ? '已发送' : x.test_kind === 'auto' ? '不发送（自动测试账号）' : err ? '发送失败（' + esc(err) + '）' : '未发送';
 function incidentCard(x) {
   return '<div class="inc ' + (x.level === 'moderate' ? 'moderate' : '') + '"><div class="inline">' + chip(LEVEL, x.level) +
     '<strong>' + esc(CAT[x.category] || x.category) + '</strong><span class="small muted">' + fmtTime(x.created_at) +
     (x.t_offset != null ? ' · 录音 ' + fmtDur(x.t_offset) : '') + ' · ' + esc(ACTION[x.action] || x.action) + '</span></div>' +
     '<div class="quote">「' + esc(x.trigger_text) + '」</div><div class="small">' + esc(x.reason) + '</div>' +
-    '<div class="small muted" style="margin-top:8px">提醒邮件：' + (x.emailed ? '已发送' : (x.email_error ? '发送失败（' + esc(x.email_error) + '）' : '未发送')) + ' · ' +
+    '<div class="small muted" style="margin-top:8px">提醒邮件：研究团队 ' + mailState(x, x.emailed, x.email_error) +
+    (x.level === 'high' ? ' · 紧急联系人 ' + (x.contact_to ? mailState(x, x.contact_emailed, x.contact_email_error) + '（' + esc(x.contact_to) + '）'
+      : (x.test_kind === 'auto' ? '不发送（自动测试账号）' : '未填写')) : '') + ' · ' +
     (x.reviewed_at ? '已由 ' + esc(x.reviewed_by) + ' 于 ' + fmtTime(x.reviewed_at) + ' 复核' + (x.review_notes ? '：' + esc(x.review_notes) : '')
       : '<a href="javascript:void 0" class="rv" data-id="' + x.id + '">标记为已复核</a>') + '</div></div>';
 }
@@ -163,6 +174,9 @@ routes.interview = async function (id) {
   view.innerHTML = '<a class="back" href="#participants">← 参与者列表</a>' +
     head('Interview · ' + esc(d.username), esc(d.code || d.username), chip(STATUS, d.status) + '&nbsp;&nbsp;' + where, tools) +
     '<div class="grid2 reveal"><div class="card"><dl class="kv"><dt>编号</dt><dd>' + esc(d.code || '—') + '</dd><dt>登录账号</dt><dd>' + esc(d.username) + '</dd>' +
+      '<dt>账号类型</dt><dd>' + (KIND[d.test_kind] || '正式参与者') + '</dd>' +
+      '<dt>紧急联系人</dt><dd>' + (d.ec_email ? esc(d.ec_email) + '<br><span class="small muted">对参与者的称呼：' + esc(d.ec_name || '—') +
+        ' · 同意通知于 ' + fmtTime(d.ec_consent_at) + '</span>' : '未填写') + '</dd>' +
       '<dt>年龄</dt><dd>' + esc(d.age == null ? '—' : d.age) + '</dd><dt>备注</dt><dd>' + esc(d.notes || '—') + '</dd>' +
       '<dt>希望的称呼</dt><dd>' + esc(d.preferred_name || '—') + '</dd><dt>首次开始</dt><dd>' + fmtTime(d.started_at) + '</dd>' +
       '<dt>完成时间</dt><dd>' + fmtTime(d.completed_at) + '</dd></dl></div>' +
@@ -200,12 +214,12 @@ function bindInterview(d, p) {
   $('#edit').onclick = () => {
     const m = modal('<h2>编辑参与者信息</h2><div style="margin-top:16px"><label class="field"><span>编号</span><input type="text" id="eCode" value="' + esc(d.code || '') + '"></label>' +
       '<label class="field"><span>年龄</span><input type="number" id="eAge" value="' + esc(d.age == null ? '' : d.age) + '"></label>' +
-      '<label class="field"><span>备注</span><textarea id="eNotes">' + esc(d.notes || '') + '</textarea></label></div>' +
+      '<label class="field"><span>备注</span><textarea id="eNotes">' + esc(d.notes || '') + '</textarea></label>' + kindSelect('eKind', d.test_kind) + '</div>' +
       '<div class="actions"><button class="btn" id="eX">取消</button><button class="btn primary" id="eGo">保存</button></div>');
     $('#eX', m).onclick = m.close;
     $('#eGo', m).onclick = async () => {
       const age = $('#eAge', m).value.trim();
-      await api('/api/admin/participants/' + d.user_id, { method: 'PATCH', body: { code: $('#eCode', m).value.trim(), age: age === '' ? null : +age, notes: $('#eNotes', m).value.trim() } });
+      await api('/api/admin/participants/' + d.user_id, { method: 'PATCH', body: { code: $('#eCode', m).value.trim(), age: age === '' ? null : +age, notes: $('#eNotes', m).value.trim(), test_kind: $('#eKind', m).value || null } });
       m.close(); toast('已保存'); route();
     };
   };
@@ -238,17 +252,21 @@ routes.settings = async function () {
   const fld = (label, id, type, val, ph) => '<label class="field"><span>' + label + '</span><input type="' + type + '" id="' + id + '" value="' + esc(val == null ? '' : val) + '" placeholder="' + esc(ph || '') + '" autocomplete="off"></label>';
   view.innerHTML = head('Settings', '设置') +
     '<div class="reveal"><div class="section" style="margin-top:0"><h2>风险提醒邮件</h2><div class="card">' +
-      '<label class="field"><span>收件人（每行一个邮箱地址）</span><textarea id="rcpt">' + esc((s.alert_recipients || []).join('\n')) + '</textarea></label>' +
+      '<label class="field"><span>研究团队收件人（每行一个邮箱，例如研究人员、医院、咨询师；收到所有参与者的提醒）</span><textarea id="rcpt">' + esc((s.alert_recipients || []).join('\n')) + '</textarea></label>' +
       '<label class="check" style="margin-bottom:20px"><input type="checkbox" id="mod"' + (s.alert_on_moderate ? ' checked' : '') + '><span>「需关注」级别也发送提醒' +
       '<br><span class="small muted">高风险事件总会发送提醒。邮件只包含参与者编号、时间、类别和处理方式，不包含访谈内容。</span></span></label>' +
+      '<p class="small muted">参与者的紧急联系人：每位参与者在开始访谈前填写（必填），只会收到与这位参与者有关的高风险提醒，' +
+      '内容是请对方尽快联系参与者，附心理援助热线，不包含研究主题、风险类别和访谈内容。可在参与者详情页查看。</p>' +
       '<button class="btn primary sm" id="saveAlert">保存</button></div></div>' +
     '<div class="section"><h2>发件邮箱（SMTP）</h2><div class="card"><div class="grid2" style="gap:0 16px">' +
-      fld('SMTP 服务器', 'sHost', 'text', smtp.host, 'smtp.example.com') +
+      fld('SMTP 服务器', 'sHost', 'text', smtp.host, 'smtp.qq.com') +
       '<div class="grid2" style="gap:0 12px">' + fld('端口', 'sPort', 'number', smtp.port || 465) +
       '<label class="field"><span>加密方式</span><select id="sSec">' + sec + '</select></label></div>' +
       fld('用户名', 'sUser', 'text', smtp.username) +
       '<label class="field"><span>密码或授权码</span><input type="password" id="sPass" autocomplete="new-password" placeholder="' + (smtp.password_set ? '已设置（留空表示不修改）' : '') + '"></label>' +
       fld('发件人地址', 'sFrom', 'email', smtp.sender) + '</div>' +
+      '<p class="small muted">QQ 邮箱：服务器 smtp.qq.com，端口 465，SSL/TLS；用户名和发件人地址都填完整的 QQ 邮箱地址；' +
+      '密码填 QQ 邮箱设置里开启 SMTP 服务时生成的授权码（不是 QQ 密码）。</p>' +
       '<div class="inline"><button class="btn primary sm" id="saveSmtp">保存</button><span class="small muted" style="margin-left:12px">测试发送到</span>' +
       '<input type="email" id="tTo" placeholder="收件邮箱"><button class="btn sm" id="tGo">发送测试邮件</button></div></div></div>' +
     '<div class="section"><h2>支持热线</h2><div class="card"><p class="small muted">访谈因高风险终止时，这些热线会显示给参与者。请确认号码准确有效。</p>' +

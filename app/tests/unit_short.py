@@ -1,4 +1,5 @@
-"""Offline check of short answers and repeats: a short 对 / 没问题 makes the engine reply at once, a lone 嗯 does not; a short
+"""Offline check of short answers and repeats: a short 对 / 没问题 makes the engine reply at once, a lone 嗯 does not, nor does
+the start of a sentence followed by a pause (我觉得最大的困难是……, which the turn question judges unfinished); a short
 word the engine did not hear (said over the end of the interviewer, or turned down by the gate as noise) is passed
 on once the transcript shows it is words; noise is not; going on talking cancels the nudge, a knock does not; the next reply
 may not repeat stretches of the previous one; a reply that repeats in other words counts as a stall; which reply is a scripted
@@ -35,12 +36,25 @@ HOW = {"passed": (True, True, True),      # (Silero speech, audible, the engine 
 def frame(s, level, how):
     s.gate.speech, s.gate.audible = HOW[how][:2]; s._track_utterance(np.full(1600, level, np.float32))
 class Ad:
-    def __init__(self): self.cfg = {"extra_body": dict(I.TURN_TAKING)}; self.sent = []
-    async def set_instructions(self, text): self.sent.append((text, dict(self.cfg["extra_body"]))); return True, None
+    def __init__(self): self.cfg = {"extra_body": dict(I.TURN_TAKING)}; self.sent = []; self.log = []
+    async def set_instructions(self, text): self.sent.append((text, dict(self.cfg["extra_body"]))); self.log.append("update"); return True, None
+    async def send_audio(self, a): self.log.append("audio")
+
+async def passed_on(s):
+    """A short answer the engine did not hear is passed on: with the next frame its audio goes to the engine, and only
+    after it the turn-taking values that ask for the reply now (the other way round the engine answered what it had)."""
+    if s.replay is None or s.nudge is not None: return False
+    s.ad.log.clear(); await s._send_replay(); await asyncio.sleep(0.05)
+    log = s.ad.log
+    return s.nudge is not None and "audio" in log and "update" in log and log.index("update") > max(i for i, x in enumerate(log) if x == "audio")
 
 HEARD = {}
 async def fake_transcribe(a): return HEARD.get(round(float(a.max()), 2), "")
 I.asr.transcribe = fake_transcribe
+STATE = {}                                # the turn question (turnq): None (no answer) unless set
+async def fake_state(a, said=""): return STATE.get(round(float(a.max()), 2))
+I.turnq.state = fake_state
+def probs(**k): p = dict(finished=0.0, unfinished=0.0, backchannel=0.0, wait=0.0); p.update(k); return p
 
 def session():
     s = I.InterviewSession.__new__(I.InterviewSession)
@@ -55,6 +69,7 @@ def session():
     s.dialog, s.asked_end, s.track_lock, s.track_seq = [], 0.0, asyncio.Lock(), 0
     s.hold = s.mid_reply = s.waiting = s.wait_said = False; s.turn_speech = 0.0; s.turn_texts = []; s.ignore_rids = set()
     s.ack_cut = None; s.cut_said = ""; s.p_speech_t = s.last_ai_end = 0.0; s.sil_ref = None; s.sil_step = 0; s.last_line = {}
+    s.ans_pause = s.sp_end = s.au_end = 0.0; s.u_last_at = s.u_pause = None; s.u_pending = 0
     return s
 
 async def speak(s, level, seconds, how="passed"):
@@ -73,7 +88,7 @@ def last_guidance(s): return s.ad.sent[-1][1]["history"][-1]["text"] if s.ad.sen
 
 async def main():
     # 1. a short answer after the interviewer has finished: reply at once, with the note
-    s = session(); HEARD[0.3] = "对。"
+    s = session(); HEARD[0.3] = "对。"; STATE[0.3] = probs(backchannel=1.0)
     await speak(s, 0.3, 0.5)
     check("对 after a question: engine told to reply now", s.ad.cfg["extra_body"]["turn_fallback_s"] == I.NUDGE_FALLBACK_S, s.ad.cfg["extra_body"])
     check("  ... and nothing is added to the prompt", last_guidance(s) == s._guidance(), last_guidance(s)[:60])
@@ -83,6 +98,17 @@ async def main():
     s = session(); HEARD[0.31] = "没问题。"
     await speak(s, 0.31, 0.8)
     check("没问题: engine told to reply now", s.nudge is not None)
+    # 2b. the start of a sentence before a pause (我觉得最大的困难是……): the turn model judges it unfinished, no nudge
+    for lv, words, p in ((0.45, "我觉得最大的困难是", probs(unfinished=1.0)), (0.46, "这个", probs(unfinished=0.27, wait=0.72))):
+        s = session(); HEARD[lv] = words; STATE[lv] = p
+        await speak(s, lv, 1.0)
+        check("%s…… then a pause: not a short answer, no nudge" % words, s.nudge is None and not s.ad.sent, s.rec.ev)
+    s = session(); HEARD[0.47] = "其实挺难受的。"; STATE[0.47] = probs(finished=1.0)
+    await speak(s, 0.47, 1.5)
+    check("a complete short sentence (其实挺难受的。): nudge", s.nudge is not None)
+    s = session(); HEARD[0.48] = "うん。"; STATE[0.48] = probs(backchannel=1.0)
+    await speak(s, 0.48, 0.4)
+    check("嗯 written by the recognizer as うん: a filler, no nudge", s.nudge is None and not s.ad.sent, s.rec.ev)
     # 3. a lone filler: no nudge
     s = session(); HEARD[0.32] = "嗯。"
     await speak(s, 0.32, 0.4)
@@ -106,30 +132,30 @@ async def main():
     for _ in range(40):
         if s.replay is not None or s.nudge is not None: break
         frame(s, 0.0, "quiet"); await asyncio.sleep(0.1)
-    check("对 over a statement: passed on to the engine after it finished", s.replay is not None and s.nudge is not None and s.rec.now() >= s.play_cursor)
+    check("对 over a statement: passed on to the engine after it finished", await passed_on(s) and s.rec.now() >= s.play_cursor)
     # 7. the same at the end of a question (对 to "...对吗？"): passed on as well
     s = session(); HEARD[0.36] = "对。"
     interviewer_line(s, "那时候你是怎么想的呢？", 1.0)
     await speak(s, 0.36, 0.5, "held")
     await asyncio.sleep(2.5)
-    check("对 at the end of a question: passed on to the engine as well", s.replay is not None and s.nudge is not None)
+    check("对 at the end of a question: passed on to the engine as well", await passed_on(s))
     # 7e. ... and at the end of the opening (a scripted line ending in a request to say when ready)
     s = session(); HEARD[0.361] = "好的。"
     interviewer_line(s, script.INTRO, 1.0, scripted=script.INTRO)
     await speak(s, 0.361, 0.5, "held")
     await asyncio.sleep(2.5)
-    check("好的 at the end of the opening: passed on to the engine", s.replay is not None and s.nudge is not None)
+    check("好的 at the end of the opening: passed on to the engine", await passed_on(s))
     # 7f. 对 after the interviewer finished, turned down by the gate (Silero not sure of so short a word): passed on at once
     s = session(); HEARD[0.37] = "对。"
     interviewer_line(s, "你希望我怎么称呼你呢", -1.2)
     t_said = s.rec.now(); await speak(s, 0.37, 0.4, "muted")
-    check("对 turned down as noise: passed on to the engine at once", s.replay is not None and s.nudge is not None and s.rec.now() - t_said < 1.5,
+    check("对 turned down as noise: passed on to the engine at once", await passed_on(s) and s.rec.now() - t_said < 1.5,
           "%.1fs" % (s.rec.now() - t_said))
-    check("  ... logged as not heard by the engine, with its speech score", ("short_answer", {"text": "对。", "engine_heard": False, "speech": 0.6}) in s.rec.ev, s.rec.ev)
+    check("  ... logged as not heard by the engine, with its speech score", ("short_answer", {"text": "对。", "engine_heard": False, "speech": 0.6, "state": None}) in s.rec.ev, s.rec.ev)
     s = session(); HEARD[0.372] = "对。"
     interviewer_line(s, "你希望我怎么称呼你呢", -1.2)
     await speak(s, 0.372, 0.4, "tail")
-    check("对 the gate let through too late for the engine to hear: passed on", s.replay is not None and s.nudge is not None, s.rec.ev)
+    check("对 the gate let through too late for the engine to hear: passed on", await passed_on(s), s.rec.ev)
     s = session(); HEARD[0.371] = "好。"; s.gate.score = 0.05
     interviewer_line(s, "你希望我怎么称呼你呢", -1.2)
     await speak(s, 0.371, 0.2, "muted")
@@ -182,7 +208,7 @@ async def main():
     await speak(s, 0.38, 0.5, "held")
     s.resp["r0"]["text"] += "那在你生活中有没有发生过让你印象特别深刻的事情呢？"; s.resp["r0"]["done"] = True
     await asyncio.sleep(3.5)
-    check("held-back 是的 while the line was still being written: passed on once it ended", s.replay is not None and s.nudge is not None)
+    check("held-back 是的 while the line was still being written: passed on once it ended", await passed_on(s))
     # 7c. 对 held back early in a long statement (the line went on for seconds after it): not the answer to it
     s = session(); HEARD[0.39] = "对。"
     s.resp["r0"] = {"t0": s.rec.now() - 1, "audio": [], "text": "你小时候就发现自己和男生朋友的兴趣不同。", "done": True, "scripted": None}
