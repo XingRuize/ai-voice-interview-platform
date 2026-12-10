@@ -22,6 +22,7 @@ import time
 
 SEEK_S = float(os.environ.get("SOPHON_SEG_SEEK_S", "25"))      # from here, end the segment at the next sentence end
 FORCE_S = float(os.environ.get("SOPHON_SEG_FORCE_S", "40"))    # no sentence end by here: end it at a comma / now
+HARD_S = FORCE_S + 3                                            # no clause end written by here either: end it where it is
 AHEAD_MIN = int(os.environ.get("SOPHON_TALKER_AHEAD", "10"))   # text tokens in hand to keep stepping without a chunk
 
 END = "。！？!?；;…\n"           # sentence ends
@@ -64,7 +65,11 @@ def speech_seconds(text: str) -> float:
 def find_cut(ids: list[int], start: int, lo: int, piece, fin: bool) -> int | None:
     """Where the segment that starts at ids[start] ends (an index > lo, the text fed so far), or None (not decidable yet,
     or the reply ends first). From SEEK_S seconds of estimated speech: after the next sentence end; from FORCE_S: after
-    a clause end within the next 12 tokens, else right there. piece(id) -> the token's text."""
+    the next clause or sentence end within 12 tokens, else right there. The talker often reads right behind the thinker:
+    while those 12 tokens are not all written, it waits for them (cutting at the newest token split words: 亲身 | 经历),
+    up to HARD_S.
+    Not after the last sentence end of a finished reply (nothing would be left for the next segment).
+    piece(id) -> the text of the token."""
     clock = _Clock()
     for j in range(start, len(ids)):
         sec = clock.add(piece(ids[j]))
@@ -75,8 +80,13 @@ def find_cut(ids: list[int], start: int, lo: int, piece, fin: bool) -> int | Non
         if (p and p[-1] in END) or (p.endswith(".") and nxt[:1].isspace()):        # "3.5" is no sentence end
             return None if fin and j + 1 >= len(ids) else j + 1
         if sec >= FORCE_S:
-            soft = [k for k in range(j, min(len(ids), j + 12)) if piece(ids[k]).rstrip(" ")[-1:] in tuple(SOFT + ".")]
-            return soft[0] + 1 if soft else j + 1
+            stops = tuple(SOFT + END + ".")
+            soft = [k for k in range(j, min(len(ids), j + 12)) if piece(ids[k]).rstrip(" ")[-1:] in stops]
+            if soft:
+                return None if fin and soft[0] + 1 >= len(ids) else soft[0] + 1
+            if not fin and j + 12 > len(ids) and sec < HARD_S:
+                return None
+            return j + 1
     return None
 
 
@@ -107,7 +117,7 @@ def install(log) -> None:
                 # the chunk sender's "already sent" mark counts this request's tokens: reset it with them
                 self.chunk_transfer_adapter.requests_num_chunks_sent.pop(req.external_req_id, None)
                 _CLEAR.add(rid); RESTARTED.add(rid)
-                log.info("sophon talker: new segment for %s", rid)
+                log.info("sophon talker: new segment for %s after %d codec tokens", rid, len(req._sophon_prev_out))
         return schedule(self, *a, **k)
 
     OmniARScheduler.schedule = restart_then_schedule
@@ -150,5 +160,5 @@ def install(log) -> None:
         queue.extend(ahead)
 
     OmniChunkTransferAdapter._process_chunk_queue_legacy = process_queue_unless_ahead
-    log.info("sophon talker: long replies in segments (seek %.0f s, force %.0f s), steps ahead with %d tokens in hand",
-             SEEK_S, FORCE_S, AHEAD_MIN)
+    log.info("sophon talker: long replies in segments (seek %.0f s, force %.0f s, hard %.0f s), steps ahead with %d tokens in hand",
+             SEEK_S, FORCE_S, HARD_S, AHEAD_MIN)

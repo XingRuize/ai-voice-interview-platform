@@ -11,6 +11,11 @@ vllm_omni.platform_plugins) report the CUDA platform only in that case: NVML
 fails and the NVIDIA kernel driver is loaded. When NVML works they return None
 and the normal detection is used, so nothing changes once the driver is fixed.
 vLLM then uses its non-NVML CUDA platform (device info from torch.cuda).
+
+The same holds when NVML starts but cannot read one of the GPUs ("Unable to determine the device handle for GPU3: Unknown
+Error", one card of the machine, 2026-12-09): vLLM lists every GPU of the machine through NVML when it is imported
+(vllm/platforms/cuda.py, log_warnings) and stops at the one it cannot read, although the engine uses another. Then NVML
+is switched off for vLLM in this process (its nvmlInit raises), so vLLM takes the non-NVML platform as above.
 """
 import os
 import logging
@@ -27,9 +32,23 @@ def _nvml_broken():
             pynvml = import_pynvml()
             pynvml.nvmlInit()
             try:
-                pynvml.nvmlShutdown()
-            except Exception:
-                pass
+                unreadable = []
+                for i in range(pynvml.nvmlDeviceGetCount()):
+                    try:
+                        pynvml.nvmlDeviceGetHandleByIndex(i)
+                    except Exception:
+                        unreadable.append(i)
+            finally:
+                try:
+                    pynvml.nvmlShutdown()
+                except Exception:
+                    pass
+            if unreadable:
+                def _off(*_a, **_k):
+                    raise pynvml.NVMLError_Unknown()
+                pynvml.nvmlInit = _off
+                broken = True
+                logger.warning("NVML cannot read GPU %s; using the CUDA platform without NVML", unreadable)
         except Exception as e:
             broken = os.path.exists("/proc/driver/nvidia/version")
             if broken:

@@ -80,6 +80,16 @@ lets it start on CUDA without NVML. It does nothing once NVML works again.
 Update: the server was rebooted on 2026-12-06 (04:35); the kernel driver is now 580.196.07 too, so `nvidia-smi` and NVML
 work again and the fallback is idle. It stays registered in case the libraries are upgraded again before a reboot.
 
+GPU 3 note (2026-12-10): GPU 3 (PCI 0000:1E:00.0) stopped answering. `nvidia-smi` prints "Unable to determine the device
+handle for GPU3: ... Unknown Error" and lists the other seven cards; `platform.sh status` shows the same line. NVML still
+starts but cannot read that card, and the vLLM CUDA platform module stopped at import, so the engine could not start.
+`nvml_fallback.py` now also reads every card after `nvmlInit`; if one cannot be read it switches vLLM to CUDA without NVML
+(engine log: "NVML cannot read GPU ..."). CUDA leaves the broken card out of its numbering: CUDA index 7 no longer exists and
+the cards after GPU 3 move down by one (nvidia-smi keeps the physical numbers). `third_party/sophon-realtime/flash/start.sh`
+therefore selects the card by its UUID (`nvidia-smi -i $GPU --query-gpu=uuid`) for the engine and the MPS daemon, and uses
+the index only if no UUID is found. This renumbering affects every job on the server that picks a GPU by CUDA index, so the
+server administrators should know about the card.
+
 ## Backups (app/server/backup.py, since 2026-12-08)
 
 The web app makes them itself (no cron job), into `backups/` in the project folder:
@@ -383,6 +393,18 @@ config.py). The rest is in `app/server/waitlist.py`:
   text (at a comma by 9 s) the two long test texts were spoken in full 10 of 10 times (8 of 12 cut short before), with no
   longer pauses at the joins. Probe: `tmp/sim/say_trunc_probe.py TRIALS` (fixed texts through the say path, audio length
   against text length, clips in tmp/sim/say_probe_out); engine log scan: `tmp/sim/truncation_scan.py`.
+  Where a segment starts (2026-12-10): the talker reads right behind the text, and with no clause end in sight `find_cut`
+  used to cut at the newest token, so a segment could start mid-word or with the punctuation itself (`说点什么 | ？对这次访谈`,
+  `外表不一致 | ，你是怎么`). A fresh context voices that leading pause, and under the upstream silence ban (`silence_ban_frames`
+  6 in config/sophon_l20.yaml: the first frames of a request may not be silent) it came out as a breath plus a pause, heard
+  as a sigh near the end of long replies. Now a segment ends only after a clause or sentence end (looking up to 12 tokens
+  ahead); with none written yet it waits, and cuts where it is only at 12 s (`HARD_S`, FORCE + 3). Later segments are no
+  longer under the silence ban; `talker.py` keeps at most 2 silent frames before their first sound (`SOPHON_SEG_LEAD_KEEP`)
+  and drops the rest, so they do not start with long silence either. Probe (`tmp/sigh/join_probe.py 6`, 7 texts, 42 replies,
+  60 joins; `classify2.py` sorts each breath + pause by the segment starts the engine logs): before, 14 breath + pause in 42
+  replies, 10 of them at joins; after, 5, 4 at joins, all after a full stop or comma, and 0 of 60 segments starting with
+  punctuation. Pauses of 800 ms or more: 2 before, 3 after (longest 1.16 s, after a question mark). Test:
+  `app/tests/unit_segments.py`.
 * Engine sessions - the engine holds at most 8 sessions, and a connection closed without `{"type": "session.close"}` keeps
   its session (and its place) for 5 minutes in case it reconnects. The app adapter (`sophon_live/adapters.py`, `close`) and
   the test tools in tmp/sim now send `session.close` before closing, so ended interviews and test runs free their place at once.

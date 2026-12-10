@@ -6,7 +6,11 @@
 HERE=$(cd "$(dirname "$0")" && pwd); cd "$HERE"; mkdir -p logs
 GPU=${GPU:-0}; PORT=${PORT:-8000}; PY=$HERE/.venv/bin; MODEL_DIR=${MODEL_DIR:-$HERE/model}
 [ -f logs/server_$PORT.pid ] && PORT=$PORT bash stop.sh >/dev/null 2>&1
-DEV=$GPU
+# GPU is the nvidia-smi number (PCI order). CUDA numbers only the cards it can open: when a card of the machine fails
+# (2026-12-09: GPU 3, NVML "Unknown Error"), the cards after it move down one, and CUDA_VISIBLE_DEVICES=7 finds no card
+# or another one. The UUID always names the same card.
+CVD=$(nvidia-smi -i $GPU --query-gpu=uuid --format=csv,noheader 2>/dev/null | grep -m1 '^GPU-'); CVD=${CVD:-$GPU}
+DEV=$CVD
 # a 4B model (Sophon-Realtime-4B-Flash) gets the one-24-GB-GPU config unless CONFIG says otherwise
 grep -q '"hidden_size": 2560' "$MODEL_DIR/thinker/config.json" 2>/dev/null && IS4B=1
 SUF=1gpu; [ -n "$IS4B" ] && SUF=4b
@@ -16,7 +20,7 @@ CONFIG=${CONFIG:-sophon_realtime_flash_$SUF.yaml}
 export FLASHINFER_WORKSPACE_BASE=${FLASHINFER_WORKSPACE_BASE:-$HERE}
 if [ "${MPS:-1}" = 1 ] && command -v nvidia-cuda-mps-control >/dev/null; then   # the three stages share the GPU concurrently (MPS=0 turns it off)
   export CUDA_MPS_PIPE_DIRECTORY=$HERE/.mps/gpu$GPU/pipe CUDA_MPS_LOG_DIRECTORY=$HERE/.mps/gpu$GPU/log; mkdir -p $CUDA_MPS_PIPE_DIRECTORY $CUDA_MPS_LOG_DIRECTORY
-  echo get_server_list | nvidia-cuda-mps-control >/dev/null 2>&1 || CUDA_VISIBLE_DEVICES=$GPU nvidia-cuda-mps-control -d
+  echo get_server_list | nvidia-cuda-mps-control >/dev/null 2>&1 || CUDA_VISIBLE_DEVICES=$CVD nvidia-cuda-mps-control -d
   if echo get_server_list | nvidia-cuda-mps-control >/dev/null 2>&1; then DEV=0; echo "MPS on (GPU $GPU)"; else unset CUDA_MPS_PIPE_DIRECTORY CUDA_MPS_LOG_DIRECTORY; fi
 fi
 sed "s#__HERE__#$HERE#g" config/$CONFIG > logs/deploy_$PORT.yaml

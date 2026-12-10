@@ -24,6 +24,7 @@ PROMPT_LEN = 10                      # 3 role + 6 codec prefix + 1 (first text t
 _VOICE_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 MAX_REF_S = float(os.environ.get("SOPHON_MAX_REF_SECONDS", "15"))   # longer reference clips are cut
 FRAMES_PER_TOK = int(os.environ.get("SOPHON_FRAMES_PER_TOKEN", "12"))  # runaway guard: total frame cap ~= 12 frames/text token + 60
+LEAD_KEEP = int(os.environ.get("SOPHON_SEG_LEAD_KEEP", "2"))  # silent frames (80 ms) kept where a later segment of a long reply starts
 
 
 def _first(x, default=None):
@@ -50,6 +51,7 @@ class SophonTTSTalker(Qwen3TTSTalkerForConditionalGeneration):
         self._bad: set[tuple[str, float]] = set()
         self._force_eos: set[str] = set()
         self._text_open: set[str] = set()     # the end of their text (tts_eos) is not fed yet: no codec EOS (it would end the reply)
+        self._lead: dict[str, int] = {}       # a later segment of a long reply that has not made a sound yet: silent frames kept
         # Long replies in segments (segreg): per request {"start": first text id of the segment, "end": cut or None}
         self._seg: dict[str, dict] = {}
         self._pieces: dict[int, str] = {}
@@ -197,7 +199,17 @@ class SophonTTSTalker(Qwen3TTSTalkerForConditionalGeneration):
             if fin and not ids:
                 self._force_eos.add(rid)                  # no text (full-duplex turn-check request): finish immediately
             else:
-                self._req_x_vector_only[rid] = True       # forbid silence in the first frames (original guard for x-vector cloning)
+                # A fresh talker context often starts with silence, sometimes seconds of it (upstream #4966). Where a reply
+                # starts, silence is banned in the first 6 frames (upstream guard), so the first sound is not delayed. A later
+                # segment of a long reply (segreg) follows speech: banned from silence there, the talker filled those 0.48 s
+                # with a breath, heard as a sigh in the middle of the reply (23 in 388 recorded replies, 2026-12-09); not
+                # banned, it sometimes paused for seconds. So there silence is allowed and make_omni_output drops it.
+                self._req_x_vector_only[rid] = start == 0
+                if start > 0:
+                    self._lead[rid] = 0
+                    logger.info("sophon talker: next segment of %s starts at %r", rid, "".join(self._piece(i) for i in seg_ids[:6]))
+                else:
+                    self._lead.pop(rid, None)
         upd = {
             "hidden_states": {"trailing_text": trailing.detach()},
             "meta": {"talker_text_offset": 0, "codec_streaming": True, "talker_prefill_offset": span,
@@ -262,12 +274,44 @@ class SophonTTSTalker(Qwen3TTSTalkerForConditionalGeneration):
                 hs["trailing_text"] = ext["trailing_text"].detach()
         return upd
 
+    # ---------- a later segment of a long reply: no silence before its first sound ----------
+    def make_omni_output(self, model_outputs, **kwargs: Any):
+        """Where a later segment starts, the segment before has just ended with its own pause: keep at most LEAD_KEEP
+        silent frames (codebook-0 ids of the upstream silence vocabulary) before the first sound of the segment and do
+        not voice the rest (codec_frame_valid 0: they never reach code2wav)."""
+        out = super().make_omni_output(model_outputs, **kwargs)
+        if not self._lead or not self._silence_ban_frames:
+            return out
+        mm = getattr(out, "multimodal_outputs", None) or {}
+        valid = (mm.get("meta") or {}).get("codec_frame_valid"); codes = (mm.get("codes") or {}).get("audio")
+        infos = kwargs.get("model_intermediate_buffer") or kwargs.get("runtime_additional_information") or []
+        if not isinstance(valid, torch.Tensor) or not isinstance(codes, torch.Tensor) or codes.ndim != 2:
+            return out
+        row = 0
+        for info in infos:
+            ac = (info.get("codes") or {}).get("audio") if isinstance(info, dict) else None
+            if not isinstance(ac, torch.Tensor):
+                continue
+            row += int(ac.shape[0]); rid = info.get("request_id")
+            if rid not in self._lead or row > valid.shape[0] or not bool(valid[row - 1].item()):
+                continue
+            if bool(self._silence_mask[int(codes[row - 1, 0].item())].item()):
+                if self._lead[rid] >= LEAD_KEEP:
+                    valid[row - 1] = 0
+                else:
+                    self._lead[rid] += 1
+            else:
+                del self._lead[rid]
+        return out
+
     # ---------- runaway guard: force codec EOS when the cap is reached ----------
     def set_batch_req_ids(self, req_ids) -> None:
         super().set_batch_req_ids(req_ids)
-        if self._force_eos or self._text_open:
+        if self._force_eos or self._text_open or self._lead:
             live = set(self._batch_req_ids)
             self._force_eos &= live
+            if len(self._lead) > 64:
+                self._lead = {k: v for k, v in self._lead.items() if k in live}
 
     def compute_logits(self, hidden_states, sampling_metadata: Any = None):
         logits = super().compute_logits(hidden_states, sampling_metadata)
